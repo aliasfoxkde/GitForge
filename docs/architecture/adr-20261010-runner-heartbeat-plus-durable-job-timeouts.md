@@ -5,7 +5,7 @@
 watchdog; `gitforge-scheduler` `mark_stale_runners_offline` /
 `reconcile_expired`; the 2026-10-10 false-green incident (run
 `89f4b2a8`, see CAMPAIGN_PLAN_2026-10-03.md) and the runner_lost /
-heartbeat-stall incident class in `docs/planning/MASTER_PLAN_2026-09-20.md`.
+heartbeat-stall incident class in `docs/MASTER_PLAN_2026-09-20.md`.
 
 ## Context
 

@@ -3,7 +3,7 @@
 Date: 2026-08-07
 
 > Superseded as the execution ledger by
-> [planning/COMPREHENSIVE_EXECUTION_PLAN_2026-08-28.md](planning/COMPREHENSIVE_EXECUTION_PLAN_2026-08-28.md).
+> [COMPREHENSIVE_EXECUTION_PLAN_2026-08-28.md](COMPREHENSIVE_EXECUTION_PLAN_2026-08-28.md).
 > Retain this document as historical task context; verify its status claims
 > against the dated audit before acting.
 
@@ -12,7 +12,7 @@ This plan is written for a follow-on AI agent. Work top to bottom. Do not start 
 ## Operating Rules For The Next AI
 
 1. Preserve unrelated working-tree changes. Inspect `git status --short` before edits.
-2. Use codebase-memory graph tools for code discovery when available. Scope product-code queries to `crates/`, `services/`, and top-level `tests/`; `template-parts/` is historical/template material.
+2. Use codebase-memory graph tools for code discovery when available. Scope product-code queries to `crates/`, `services/`, and top-level `tests/`; `` is historical/template material.
 3. Keep each task small enough to verify independently.
 4. Prefer existing crate boundaries and patterns over new abstractions.
 5. Run the smallest relevant test first, then the full verification set before handoff.
@@ -461,9 +461,9 @@ Files/directories:
 - `docs/MASTER_PLAN.md`
 - `docs/TASKS.md`
 - `docs/PROGRESS.md`
-- `docs/planning/`
-- `docs/project_notes/`
-- `docs/template-dev/`
+- `docs/`
+- `docs/`
+- `docs/`
 
 Implementation plan:
 
