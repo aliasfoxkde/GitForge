@@ -57,6 +57,10 @@ pub struct SubmitJobRequest {
     pub idempotency_key: String,
     /// Optional bounded timeout such as `45m` or `900s`.
     pub timeout: Option<String>,
+    /// Runner capabilities the job requires (DRS-505). Omitted or empty
+    /// matches every runner.
+    #[serde(default)]
+    pub runs_on: Vec<String>,
 }
 
 /// Request to register a pipeline definition for a repository.
@@ -1304,6 +1308,7 @@ async fn submit_job(
     job.commands = request.commands.clone();
     job.working_dir = request.working_dir.clone();
     job.timeout_secs = timeout_secs;
+    job.runs_on = request.runs_on.clone();
     if let Err(error) = JobQueries::create(&pool, &job).await {
         tracing::error!(%error, %job_id, "failed to create submitted job");
         let _ = JobQueries::delete_idempotency(&pool, &scope, &request.idempotency_key).await;

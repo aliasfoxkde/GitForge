@@ -728,6 +728,7 @@ fn entry_job_definition() -> Value {
             cache: None,
             lane: Default::default(),
             fault: None,
+            runs_on: Vec::new(),
         }],
     })
     .unwrap()

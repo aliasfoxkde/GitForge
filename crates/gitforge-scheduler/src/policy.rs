@@ -84,6 +84,7 @@ mod tests {
             status: status.to_string(),
             capacity,
             storage_domain: "test-domain".to_string(),
+            labels: Vec::new(),
             paused: false,
             pause_generation: 0,
             last_heartbeat: None,

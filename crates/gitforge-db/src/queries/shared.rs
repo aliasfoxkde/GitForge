@@ -256,6 +256,44 @@ pub fn hydrate_pipeline_run(row: sqlx::sqlite::SqliteRow) -> Result<crate::model
     })
 }
 
+/// Parse a JSON array-of-strings column that defaults to `[]`. Capability
+/// metadata is advisory: a malformed value reads as an empty requirement
+/// list rather than failing the job load.
+fn parse_json_string_list(
+    row: &sqlx::sqlite::SqliteRow,
+    column: &str,
+    what: &str,
+) -> Result<Vec<String>> {
+    let raw: Option<String> = row
+        .try_get(column)
+        .map_err(|error| Error::database(format!("invalid {what} column `{column}`: {error}")))?;
+    let parsed: serde_json::Value = serde_json::from_str(raw.as_deref().unwrap_or("[]").trim())
+        .unwrap_or(serde_json::Value::Null);
+    Ok(parsed.as_array().map_or_default(|items| {
+        items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect()
+    }))
+}
+
+/// Parse the runners.labels JSON column; an empty or malformed value is
+/// treated as no advertised capabilities rather than a load failure —
+/// capability matching is advisory metadata, not identity data.
+fn parse_runner_labels(row: &sqlx::sqlite::SqliteRow) -> Result<Vec<String>> {
+    let raw: String = row
+        .try_get("labels")
+        .map_err(|error| Error::database(format!("invalid runner labels column: {error}")))?;
+    let parsed: serde_json::Value =
+        serde_json::from_str(raw.trim()).unwrap_or(serde_json::Value::Null);
+    Ok(parsed.as_array().map_or_default(|items| {
+        items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect()
+    }))
+}
+
 pub fn hydrate_job(row: sqlx::sqlite::SqliteRow) -> Result<crate::models::Job> {
     let commands: Option<String> = row
         .try_get("commands")
@@ -333,6 +371,7 @@ pub fn hydrate_job(row: sqlx::sqlite::SqliteRow) -> Result<crate::models::Job> {
         deferred_reason: row
             .try_get("deferred_reason")
             .map_err(|error| Error::database(format!("invalid job deferred reason: {error}")))?,
+        runs_on: parse_json_string_list(&row, "runs_on", "job capability requirements")?,
     })
 }
 
@@ -361,6 +400,7 @@ pub fn hydrate_runner(row: sqlx::sqlite::SqliteRow) -> Result<crate::models::Run
         pause_generation: row.try_get("pause_generation").map_err(|error| {
             Error::database(format!("invalid runner pause generation: {error}"))
         })?,
+        labels: parse_runner_labels(&row)?,
         created_at: parse_timestamp_column(&row, "created_at")?,
     })
 }

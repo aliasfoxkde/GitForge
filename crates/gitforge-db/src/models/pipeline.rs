@@ -153,6 +153,11 @@ pub struct JobDefinition {
     /// Compiled-artifact cache requested by the job.
     #[serde(default)]
     pub cache: Option<JobCache>,
+    /// Runner capabilities the job requires (e.g. "gpu", "arm64"). A job
+    /// with `runs_on` requirements is only placed on runners whose
+    /// advertised labels cover every requirement.
+    #[serde(default)]
+    pub runs_on: Vec<String>,
 }
 
 /// Step definition within a job
@@ -261,6 +266,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             cache: None,
+            runs_on: Vec::new(),
         };
         let json = serde_json::to_string(&job).unwrap();
         assert!(json.contains("build"));

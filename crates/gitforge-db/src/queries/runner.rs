@@ -58,7 +58,9 @@ impl RunnerQueries {
         .bind(runner.capacity)
         .bind(&runner.storage_domain)
         .bind(runner.paused)
-        .bind("[]") // labels as JSON array
+        .bind(serde_json::to_string(&runner.labels).map_err(|error| {
+            Error::database(format!("failed to serialize runner labels: {error}"))
+        })?)
         .bind(runner.last_heartbeat.map(|dt| dt.to_rfc3339()))
         .bind(runner.created_at.to_rfc3339())
         .bind(runner.created_at.to_rfc3339()) // updated_at same as created_at for new runner
@@ -111,7 +113,9 @@ impl RunnerQueries {
             .bind(&runner.status)
             .bind(runner.capacity)
             .bind(&runner.storage_domain)
-            .bind("[]")
+            .bind(serde_json::to_string(&runner.labels).map_err(|error| {
+                Error::database(format!("failed to serialize runner labels: {error}"))
+            })?)
             .bind(runner.last_heartbeat.map(|date| date.to_rfc3339()))
             .bind(Utc::now().to_rfc3339())
             .bind(existing.id.to_string())
@@ -123,6 +127,7 @@ impl RunnerQueries {
             existing.status = runner.status.clone();
             existing.capacity = runner.capacity;
             existing.storage_domain = runner.storage_domain.clone();
+            existing.labels = runner.labels.clone();
             existing.last_heartbeat = runner.last_heartbeat;
             return Ok((existing, RunnerRegistration::Refreshed));
         }

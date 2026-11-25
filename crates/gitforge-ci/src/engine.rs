@@ -954,9 +954,11 @@ mod tests {
             skip_if: None,
             volumes: Vec::new(),
             cache: None,
+            retry: None,
             lane: Default::default(),
             retry: None,
             fault: None,
+            runs_on: Vec::new(),
         }
     }
 
@@ -1061,9 +1063,11 @@ mod tests {
                     skip_if: None,
                     volumes: Vec::new(),
                     cache: None,
+                    retry: None,
                     lane: Default::default(),
                     retry: None,
                     fault: None,
+                    runs_on: Vec::new(),
                 },
                 JobDefinition {
                     name: "test".to_string(),
@@ -1081,9 +1085,11 @@ mod tests {
                     skip_if: None,
                     volumes: Vec::new(),
                     cache: None,
+                    retry: None,
                     lane: Default::default(),
                     retry: None,
                     fault: None,
+                    runs_on: Vec::new(),
                 },
             ],
         }
@@ -1108,9 +1114,11 @@ mod tests {
             skip_if: None,
             volumes: Vec::new(),
             cache: None,
+            retry: None,
             lane: Default::default(),
             retry: None,
             fault: None,
+            runs_on: Vec::new(),
         };
         PipelineDefinition {
             name: "test-parallel".to_string(),
@@ -1238,9 +1246,11 @@ mod tests {
             skip_if: None,
             volumes: Vec::new(),
             cache: None,
+            retry: None,
             lane: Default::default(),
             retry: None,
             fault: None,
+            runs_on: Vec::new(),
         });
 
         let engine = CiEngine::new(event, chain).await.unwrap();
@@ -1298,9 +1308,11 @@ mod tests {
             skip_if: None,
             volumes: Vec::new(),
             cache: None,
+            retry: None,
             lane: Default::default(),
             retry: None,
             fault: None,
+            runs_on: Vec::new(),
         });
 
         let engine = CiEngine::new(event, chain).await.unwrap();
@@ -1695,9 +1707,11 @@ mod tests {
                     skip_if: None,
                     volumes: Vec::new(),
                     cache: None,
+                    retry: None,
                     lane: Default::default(),
                     retry: None,
                     fault: None,
+                    runs_on: Vec::new(),
                 },
                 JobDefinition {
                     name: "clippy".to_string(),
@@ -1709,9 +1723,11 @@ mod tests {
                     skip_if,
                     volumes: Vec::new(),
                     cache: None,
+                    retry: None,
                     lane: Default::default(),
                     retry: None,
                     fault: None,
+                    runs_on: Vec::new(),
                 },
             ],
         }

@@ -169,6 +169,10 @@ pub struct Job {
     /// scratch_headroom, ...). `None` once assigned; surfaced in queue
     /// status so a queued job explains its wait.
     pub deferred_reason: Option<String>,
+    /// Runner capabilities this job requires (DRS-505). An empty list
+    /// matches every runner.
+    #[serde(default)]
+    pub runs_on: Vec<String>,
 }
 
 impl Job {
@@ -196,6 +200,7 @@ impl Job {
             lease_token: None,
             lane: gitforge_common::Lane::default(),
             deferred_reason: None,
+            runs_on: Vec::new(),
         }
     }
 

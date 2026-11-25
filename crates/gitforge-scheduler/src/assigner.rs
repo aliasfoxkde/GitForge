@@ -91,6 +91,14 @@ pub enum DeferredReason {
     HostResourceAdmissionBusy,
     /// Host CPU pressure is above the resource-admission limit.
     HostCpuPressure,
+    /// Every runner that already returned `infrastructure_failure` for this
+    /// job holds the eligible roster; the requeued attempt waits for another
+    /// runner instead of being handed back to a known-bad one.
+    InfrastructureRetryWait,
+    /// No online runner advertises every capability the job's `runs_on`
+    /// requires. The requirement is the job's contract, so the wait is
+    /// named rather than appearing as an unexplained lane/pressure deferral.
+    CapabilityMismatch,
     /// The scheduler could not inspect host CPU pressure.
     HostCpuPressureUnavailable,
 }
@@ -110,6 +118,8 @@ impl DeferredReason {
             DeferredReason::HostResourceAdmissionBusy => "host_resource_admission_busy",
             DeferredReason::HostCpuPressure => "host_cpu_pressure",
             DeferredReason::HostCpuPressureUnavailable => "host_cpu_pressure_unavailable",
+            DeferredReason::InfrastructureRetryWait => "infrastructure_retry_wait",
+            DeferredReason::CapabilityMismatch => "capability_mismatch",
         }
     }
 }
@@ -311,6 +321,11 @@ pub struct SchedulerState {
     /// In-memory mirror of each queued job's last deferral reason (#338),
     /// served by queue status between durable writes.
     pub deferred_reasons: HashMap<JobId, String>,
+    /// Runners whose execution of a job ended in `infrastructure_failure`.
+    /// The assigner refuses to place a requeued attempt back on one of these
+    /// runners, and the entry is removed when the job completes for real.
+    /// Bounded by MAX_INFRASTRUCTURE_RETRIES distinct runners per job.
+    pub infrastructure_failed_runners: HashMap<JobId, std::collections::HashSet<RunnerId>>,
     /// Short-lived runner cooldown after a local storage lease conflict.
     /// This prevents immediate assign/defer churn; physical host/device
     /// identity is still required for fleet-wide placement decisions.
@@ -352,9 +367,19 @@ pub struct JobExecutionDefinition {
     /// CI parser rejects the key otherwise). Absent callers default to
     /// `None` — real execution.
     pub fault: Option<gitforge_common::Fault>,
+    /// Runner capabilities the job requires (DRS-505). A job whose
+    /// requirements are not covered by a runner's advertised labels is
+    /// never placed on that runner.
+    pub runs_on: Vec<String>,
 }
 
 pub const DEFAULT_JOB_TIMEOUT_SECS: u64 = 300;
+
+/// Distinct runners a job may try before an `infrastructure_failure` grades
+/// the attempt terminal. Two retries covers a two-runner fleet losing one
+/// host; beyond that the failure is almost certainly the job's contract,
+/// not the fleet's.
+pub const MAX_INFRASTRUCTURE_RETRIES: usize = 3;
 
 /// Return the scheduler resource class for Cargo compilation work. A runner
 /// admits one such job at a time to bound aggregate compiler I/O and avoid
@@ -366,6 +391,15 @@ fn resource_class(definition: &JobExecutionDefinition) -> Option<&'static str> {
         .iter()
         .any(|command| cargo_build_workload(command))
         .then_some("cargo-build")
+}
+
+/// True when the runner advertises every capability the job requires.
+/// An empty requirement list matches every runner — jobs without `runs_on`
+/// keep the pre-capability placement behavior exactly.
+fn runner_covers_requirements(runner: &Runner, required: &[String]) -> bool {
+    required
+        .iter()
+        .all(|need| runner.labels.iter().any(|label| label == need))
 }
 
 fn runner_has_resource_class_conflict(
@@ -405,6 +439,7 @@ impl SchedulerState {
             cancelled_jobs: std::collections::HashSet::new(),
             deferred_reasons: HashMap::new(),
             storage_lease_blocked_runners: HashMap::new(),
+            infrastructure_failed_runners: HashMap::new(),
         }
     }
 
@@ -678,6 +713,7 @@ impl Scheduler {
                 volumes: Vec::new(),
                 lane: gitforge_common::Lane::Standard,
                 fault: None,
+                runs_on: Vec::new(),
             },
         )
         .await
@@ -781,6 +817,7 @@ impl Scheduler {
                     &step_working_directories,
                     timeout_secs,
                     lane,
+                    &definition.runs_on,
                 )
             })
             .await?;
@@ -805,6 +842,7 @@ impl Scheduler {
                 volumes: definition.volumes.clone(),
                 lane: definition.lane,
                 fault: None,
+                runs_on: definition.runs_on.clone(),
             },
         );
         tracing::debug!("job {} enqueued", job_id);
@@ -1239,6 +1277,7 @@ impl Scheduler {
                         volumes: Vec::new(),
                         lane: gitforge_common::Lane::Standard,
                         fault: None,
+                        runs_on: job.runs_on.clone(),
                     }
                 });
                 readopted += 1;
@@ -1804,6 +1843,8 @@ impl Scheduler {
             let mut host_storage_lease_blocked = false;
             let mut storage_domain_blocked = false;
             let mut host_pressure_blocked = None;
+            let mut capability_blocked = false;
+            let mut infrastructure_retry_blocked = false;
             // Restart recovery can re-adopt a live job before that runner
             // reconnects and republishes its storage domain. Until then we
             // cannot prove which storage domain is busy, so fail closed for
@@ -1868,6 +1909,20 @@ impl Scheduler {
                             }
                         }
                     }
+                }
+                if let Some(definition) = &definition {
+                    if !runner_covers_requirements(runner, &definition.runs_on) {
+                        capability_blocked = true;
+                        runner.capacity = 0;
+                    }
+                }
+                if state
+                    .infrastructure_failed_runners
+                    .get(&job_id)
+                    .is_some_and(|failed| failed.contains(&runner.id))
+                {
+                    infrastructure_retry_blocked = true;
+                    runner.capacity = 0;
                 }
                 if pressure_sensitive
                     && state.storage_lease_blocked_runners.contains_key(&runner.id)
@@ -1985,6 +2040,26 @@ impl Scheduler {
                             job_id,
                             DeferredReason::HostResourceAdmissionBusy,
                         );
+                    } else if infrastructure_retry_blocked {
+                        tracing::debug!(
+                            "job {} deferred: every eligible runner already returned infrastructure_failure for it",
+                            job_id
+                        );
+                        self.record_deferral(
+                            &mut state,
+                            job_id,
+                            DeferredReason::InfrastructureRetryWait,
+                        );
+                    } else if capability_blocked {
+                        tracing::debug!(
+                            "job {} deferred: no online runner advertises every required capability",
+                            job_id
+                        );
+                        self.record_deferral(
+                            &mut state,
+                            job_id,
+                            DeferredReason::CapabilityMismatch,
+                        );
                     } else if class_conflict_blocked {
                         // The exclusive resource class is what removed the
                         // capacity of every runner that had any. Name it
@@ -2100,6 +2175,7 @@ impl Scheduler {
                         volumes: Vec::new(),
                         lane: gitforge_common::Lane::Standard,
                         fault: None,
+                        runs_on: db_job.runs_on.clone(),
                     }
                 });
                 loaded += 1;
@@ -2620,6 +2696,36 @@ impl Scheduler {
                 anyhow::bail!("invalid job lease or runner assignment");
             }
         }
+        // An infrastructure failure is not the job's verdict: the container
+        // backend, image pull, or workspace mount broke under this runner.
+        // Record the attempt, ban that runner for this job, and requeue so
+        // the next tick places it on a different eligible runner — up to
+        // MAX_INFRASTRUCTURE_RETRIES distinct runners, after which the
+        // failure is treated as the job's terminal outcome.
+        if outcome == JobOutcome::InfrastructureFailure {
+            let exhausted = {
+                let state = self.state.read().await;
+                state
+                    .infrastructure_failed_runners
+                    .get(&job_id)
+                    .is_some_and(|failed| failed.len() >= MAX_INFRASTRUCTURE_RETRIES)
+            };
+            if !exhausted {
+                return self
+                    .retry_job_after_infrastructure_failure(
+                        job_id,
+                        runner_id,
+                        lease_token,
+                        result_json,
+                    )
+                    .await;
+            }
+            tracing::warn!(
+                %job_id,
+                limit = MAX_INFRASTRUCTURE_RETRIES,
+                "infrastructure failures exhausted the retry budget; grading the attempt terminal"
+            );
+        }
         if let Some(pool) = &self.db_pool {
             // Same F23 discipline as the lease start: the completion write is
             // the durable record of the job's outcome. Losing it to a
@@ -2650,6 +2756,80 @@ impl Scheduler {
             }
         }
         self.complete_job(job_id, outcome, result_json).await
+    }
+
+    /// Requeue a job whose attempt ended in `infrastructure_failure`.
+    ///
+    /// The attempt itself is recorded as a terminal `infrastructure_failure`
+    /// receipt (the audit trail keeps every failed attempt), then the row is
+    /// requeued for a fresh lease on a different runner. The in-memory
+    /// mirror drops the assignment and re-enqueues; the next assigner tick
+    /// refuses the failed runner for this job.
+    async fn retry_job_after_infrastructure_failure(
+        &self,
+        job_id: JobId,
+        runner_id: RunnerId,
+        lease_token: &str,
+        receipt: String,
+    ) -> anyhow::Result<()> {
+        let (pipeline_run_id, repo_id) = {
+            let state = self.state.read().await;
+            let Some((_, pipeline_run_id, repo_id)) = state.assigned_jobs.get(&job_id).copied()
+            else {
+                anyhow::bail!(
+                    "job {job_id} is not assigned; cannot retry after infrastructure failure"
+                );
+            };
+            if state.job_leases.get(&job_id).map(String::as_str) != Some(lease_token) {
+                anyhow::bail!("invalid job lease for infrastructure retry");
+            }
+            (pipeline_run_id, repo_id)
+        };
+
+        if let Some(pool) = &self.db_pool {
+            let accepted = persist_with_retry("infrastructure retry requeue", job_id, || {
+                gitforge_db::queries::JobQueries::requeue_after_infrastructure_failure(
+                    pool, job_id, runner_id,
+                )
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            if !accepted {
+                // `requeue_after_infrastructure_failure` reports success by
+                // writing rows; a zero-row update means the durable lease
+                // died mid-execution, same fence as a stale completion.
+                self.fence_dead_lease(job_id, runner_id).await;
+                anyhow::bail!("durable job lease is no longer active");
+            }
+        }
+
+        let mut state = self.state.write().await;
+        // Mirror state may have moved while the durable write yielded.
+        if state.assigned_jobs.get(&job_id) != Some(&(runner_id, pipeline_run_id, repo_id)) {
+            tracing::warn!(%job_id, "skipping stale infrastructure-retry snapshot");
+            return Ok(());
+        }
+        state
+            .infrastructure_failed_runners
+            .entry(job_id)
+            .or_default()
+            .insert(runner_id);
+        state.job_assignments.remove(&job_id);
+        state.assigned_jobs.remove(&job_id);
+        state.job_leases.remove(&job_id);
+        state.completed_receipts.insert(job_id, receipt);
+        state.queue.enqueue(crate::queue::QueuedJob::new(
+            job_id,
+            pipeline_run_id,
+            repo_id,
+        ));
+        tracing::info!(
+            %job_id,
+            %runner_id,
+            attempt = state.infrastructure_failed_runners.get(&job_id).map_or(0, HashSet::len),
+            "requeued job after infrastructure failure on a different runner"
+        );
+        Ok(())
     }
 
     /// Append runner output to the durable log ledger under the active lease.
@@ -2757,6 +2937,7 @@ impl Scheduler {
         state.job_assignments.remove(&job_id);
         state.assigned_jobs.remove(&job_id);
         state.job_leases.remove(&job_id);
+        state.infrastructure_failed_runners.remove(&job_id);
         if let Some((runner_id, pipeline_run_id, _repo_id)) = assignment {
             let _ = self.event_tx.send(SchedulerEvent::JobCompleted {
                 job_id,
@@ -2893,6 +3074,7 @@ mod tests {
             status: status.to_string(),
             capacity,
             storage_domain: "test-domain".to_string(),
+            labels: Vec::new(),
             paused: false,
             pause_generation: 0,
             last_heartbeat: None,
@@ -2969,6 +3151,7 @@ mod tests {
             volumes: Vec::new(),
             lane: gitforge_common::Lane::Standard,
             fault: None,
+            runs_on: Vec::new(),
         }
     }
 
@@ -2985,6 +3168,7 @@ mod tests {
             volumes: Vec::new(),
             lane: gitforge_common::Lane::Standard,
             fault: None,
+            runs_on: Vec::new(),
         }
     }
 
@@ -3065,6 +3249,7 @@ mod tests {
             volumes: Vec::new(),
             lane: gitforge_common::Lane::Standard,
             fault: None,
+            runs_on: Vec::new(),
         }
     }
 
@@ -3258,6 +3443,7 @@ mod tests {
                     volumes: Vec::new(),
                     lane: gitforge_common::Lane::Standard,
                     fault: None,
+                    runs_on: Vec::new(),
                 },
             )
             .await
@@ -3340,6 +3526,7 @@ mod tests {
             volumes: Vec::new(),
             lane: Lane::Standard,
             fault: None,
+            runs_on: Vec::new(),
         };
         scheduler
             .enqueue_with_definition_and_image_and_timeout(job_id, run_id, repo_id, definition)
@@ -4347,6 +4534,7 @@ mod tests {
                     volumes: Vec::new(),
                     lane: Lane::Heavy,
                     fault: None,
+                    runs_on: Vec::new(),
                 },
             )
             .await
@@ -5412,6 +5600,7 @@ mod tests {
             volumes: Vec::new(),
             lane,
             fault: None,
+            runs_on: Vec::new(),
         }
     }
 
@@ -5674,6 +5863,7 @@ mod tests {
             volumes: Vec::new(),
             lane: gitforge_common::Lane::Standard,
             fault: None,
+            runs_on: Vec::new(),
         };
 
         scheduler
@@ -5785,6 +5975,7 @@ mod tests {
                     volumes: Vec::new(),
                     lane: gitforge_common::Lane::Standard,
                     fault: None,
+                    runs_on: Vec::new(),
                 },
             )
             .await
@@ -5809,6 +6000,231 @@ mod tests {
         assert_eq!(
             handed_out, lease,
             "the runner must be handed the token the durable row carries"
+        );
+    }
+
+    /// DRS-505: capability matching pins a job to runners whose advertised
+    /// labels cover every `runs_on` requirement. An empty requirement list
+    /// matches every runner.
+    #[test]
+    fn capability_requirements_gate_runner_eligibility() {
+        let mut runner = make_runner(RunnerId::new(), "labelled", "online", 1);
+        runner.labels = vec!["gpu".to_string(), "linux".to_string()];
+        assert!(runner_covers_requirements(&runner, &["gpu".to_string()]));
+        assert!(runner_covers_requirements(
+            &runner,
+            &["gpu".to_string(), "linux".to_string()]
+        ));
+        assert!(
+            !runner_covers_requirements(&runner, &["macos".to_string()]),
+            "an unadvertised requirement must block the runner"
+        );
+        assert!(
+            runner_covers_requirements(&runner, &[]),
+            "no requirements means every runner is eligible"
+        );
+        let bare = make_runner(RunnerId::new(), "bare", "online", 1);
+        assert!(
+            !runner_covers_requirements(&bare, &["gpu".to_string()]),
+            "a runner with no labels cannot cover any requirement"
+        );
+    }
+
+    /// DRS-505: a job whose `runs_on` no online runner satisfies stays
+    /// queued with a durable `capability_mismatch` deferral instead of
+    /// being dispatched to an incapable runner.
+    #[tokio::test]
+    async fn a_capability_mismatch_job_defers_instead_of_dispatching() {
+        let scheduler = Scheduler::new();
+        let job_id = JobId::new();
+        let run_id = PipelineRunId::new();
+        let repo_id = RepoId::new();
+
+        scheduler
+            .enqueue_with_definition_and_image_and_timeout(
+                job_id,
+                run_id,
+                repo_id,
+                JobExecutionDefinition {
+                    runs_on: vec!["gpu".to_string()],
+                    ..workspace_test_definition()
+                },
+            )
+            .await
+            .unwrap();
+
+        // Only a runner without the gpu label is online.
+        scheduler
+            .register_runner(make_runner(RunnerId::new(), "no-gpu", "online", 2))
+            .await;
+        scheduler.process_queue().await;
+
+        assert!(
+            scheduler.is_assigned(job_id).await.is_none(),
+            "an incapable runner must not receive the job"
+        );
+        assert_eq!(scheduler.queue_len().await, 1);
+
+        // A capable runner arriving later picks it up.
+        let mut capable = make_runner(RunnerId::new(), "gpu-runner", "online", 1);
+        capable.labels = vec!["gpu".to_string()];
+        scheduler.register_runner(capable).await;
+        scheduler.process_queue().await;
+        assert!(
+            scheduler.is_assigned(job_id).await.is_some(),
+            "a label-covering runner must receive the job"
+        );
+    }
+
+    /// DRS-505: an infrastructure failure requeues the job and bans the
+    /// failed runner for this job, so the retry lands on a different
+    /// eligible runner.
+    #[tokio::test]
+    async fn an_infrastructure_failure_requeues_onto_a_different_runner() {
+        let pool = gitforge_db::Pool::memory().await.unwrap();
+        pool.migrate().await.unwrap();
+        let (run_id, repo_id) = seed_durable_run(&pool).await;
+        let scheduler = Scheduler::with_db(pool.clone());
+        let job_id = JobId::new();
+
+        scheduler
+            .enqueue_with_definition_and_image_and_timeout(
+                job_id,
+                run_id,
+                repo_id,
+                workspace_test_definition(),
+            )
+            .await
+            .unwrap();
+
+        let flaky =
+            gitforge_db::models::Runner::new("flaky-runner".to_string(), RunnerType::Docker, 1);
+        gitforge_db::queries::RunnerQueries::create(&pool, &flaky)
+            .await
+            .unwrap();
+        let healthy =
+            gitforge_db::models::Runner::new("healthy-runner".to_string(), RunnerType::Docker, 1);
+        gitforge_db::queries::RunnerQueries::create(&pool, &healthy)
+            .await
+            .unwrap();
+
+        // Mirror both registrations the way process_queue would see them.
+        scheduler.register_runner(flaky.clone()).await;
+        scheduler.register_runner(healthy.clone()).await;
+
+        scheduler.process_queue().await;
+        let first = scheduler.is_assigned(job_id).await;
+        assert!(first.is_some(), "the job is dispatched");
+
+        // The flaky runner reports an infrastructure failure.
+        let first_runner = first.unwrap();
+        let lease = scheduler.ensure_job_lease(job_id).await.unwrap();
+        scheduler
+            .complete_job_with_lease(
+                job_id,
+                first_runner,
+                &lease,
+                JobOutcome::InfrastructureFailure,
+                "{}".to_string(),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            scheduler.is_assigned(job_id).await.is_none(),
+            "the requeued job is not assigned to anyone between ticks"
+        );
+
+        scheduler.process_queue().await;
+        let second = scheduler.is_assigned(job_id).await;
+        assert!(
+            second.is_some() && second != first,
+            "the retry must land on a different runner"
+        );
+
+        let row = gitforge_db::queries::JobQueries::get(&pool, job_id)
+            .await
+            .unwrap()
+            .expect("job row");
+        assert_eq!(row.status, "assigned", "the retry re-leases the job");
+
+        // The failed attempt left an infrastructure_failure receipt.
+        let attempts: Vec<_> = {
+            let state = scheduler.state.read().await;
+            state
+                .infrastructure_failed_runners
+                .get(&job_id)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .collect()
+        };
+        assert_eq!(
+            attempts,
+            vec![first_runner],
+            "exactly the failed runner is banned for this job"
+        );
+    }
+
+    /// DRS-505: after MAX_INFRASTRUCTURE_RETRIES distinct runners failed on
+    /// infrastructure, the next report is graded terminal instead of
+    /// requeueing forever.
+    #[tokio::test]
+    async fn the_infrastructure_retry_budget_exhausts_to_a_terminal_grade() {
+        let scheduler = Scheduler::new();
+        let job_id = JobId::new();
+        let run_id = PipelineRunId::new();
+        let repo_id = RepoId::new();
+
+        scheduler
+            .enqueue_with_definition_and_image_and_timeout(
+                job_id,
+                run_id,
+                repo_id,
+                workspace_test_definition(),
+            )
+            .await
+            .unwrap();
+
+        // Fill the failure ledger to the budget.
+        {
+            let mut state = scheduler.state.write().await;
+            let failed = state
+                .infrastructure_failed_runners
+                .entry(job_id)
+                .or_default();
+            for _ in 0..MAX_INFRASTRUCTURE_RETRIES {
+                failed.insert(RunnerId::new());
+            }
+        }
+
+        let runner = make_runner(RunnerId::new(), "last-straw", "online", 1);
+        scheduler.register_runner(runner.clone()).await;
+        scheduler.process_queue().await;
+        let assigned = scheduler.is_assigned(job_id).await.unwrap();
+        assert_eq!(assigned, runner.id);
+        let lease = scheduler.ensure_job_lease(job_id).await.unwrap();
+
+        // This failure is the one over budget: no more retries.
+        scheduler
+            .complete_job_with_lease(
+                job_id,
+                runner.id,
+                &lease,
+                JobOutcome::InfrastructureFailure,
+                "{}".to_string(),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            scheduler.is_assigned(job_id).await.is_none(),
+            "the terminal grade clears the assignment"
+        );
+        assert_eq!(
+            scheduler.queue_len().await,
+            0,
+            "the job is not requeued past the retry budget"
         );
     }
 }

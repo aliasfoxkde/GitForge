@@ -472,8 +472,8 @@ impl JobQueries {
     pub async fn create(pool: &Pool, job: &crate::models::Job) -> Result<()> {
         sqlx::query(
             r#"
-            INSERT INTO jobs (id, pipeline_run_id, name, status, runner_id, started_at, finished_at, retry_count, created_at, commands, image, workspace_path, container_working_dir, step_working_directories, working_dir, timeout_secs, result_json, lane, deferred_reason)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO jobs (id, pipeline_run_id, name, status, runner_id, started_at, finished_at, retry_count, created_at, commands, image, workspace_path, container_working_dir, step_working_directories, working_dir, timeout_secs, result_json, lane, deferred_reason, runs_on)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(job.id.to_string())
@@ -495,6 +495,7 @@ impl JobQueries {
         .bind(&job.result_json)
         .bind(job.lane.as_str())
         .bind(&job.deferred_reason)
+        .bind(serde_json::to_string(&job.runs_on).unwrap_or_else(|_| "[]".to_string()))
         .execute(pool.pool())
         .await
         .map_err(|e| Error::database(format!("failed to create job: {e}")))?;
@@ -513,8 +514,8 @@ impl JobQueries {
     pub async fn create_or_open_queue(pool: &Pool, job: &crate::models::Job) -> Result<()> {
         sqlx::query(
             r#"
-            INSERT INTO jobs (id, pipeline_run_id, name, status, runner_id, started_at, finished_at, retry_count, created_at, commands, image, workspace_path, container_working_dir, step_working_directories, working_dir, timeout_secs, result_json, lane, deferred_reason)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO jobs (id, pipeline_run_id, name, status, runner_id, started_at, finished_at, retry_count, created_at, commands, image, workspace_path, container_working_dir, step_working_directories, working_dir, timeout_secs, result_json, lane, deferred_reason, runs_on)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 status = 'queued',
                 commands = excluded.commands,
@@ -525,7 +526,8 @@ impl JobQueries {
                 working_dir = excluded.working_dir,
                 timeout_secs = excluded.timeout_secs,
                 lane = excluded.lane,
-                deferred_reason = NULL
+                deferred_reason = NULL,
+                runs_on = excluded.runs_on
             "#,
         )
         .bind(job.id.to_string())
@@ -547,6 +549,7 @@ impl JobQueries {
         .bind(&job.result_json)
         .bind(job.lane.as_str())
         .bind(&job.deferred_reason)
+        .bind(serde_json::to_string(&job.runs_on).unwrap_or_else(|_| "[]".to_string()))
         .execute(pool.pool())
         .await
         .map_err(|e| Error::database(format!("failed to enqueue job: {e}")))?;
@@ -703,6 +706,27 @@ impl JobQueries {
         Ok(())
     }
 
+    /// Requeue a job for a retry on a different runner after an
+    /// infrastructure failure. Only a row actually assigned to
+    /// `excluded_runner` is eligible: the lease proves this runner owned the
+    /// attempt being retried. The row leaves the failed runner so the
+    /// scheduler's eligibility filter can steer the retry elsewhere.
+    pub async fn requeue_after_infrastructure_failure(
+        pool: &Pool,
+        id: JobId,
+        excluded_runner: RunnerId,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE jobs SET status = 'queued', runner_id = NULL, started_at = NULL, lease_token = NULL WHERE id = ? AND status IN ('assigned', 'running') AND runner_id = ?",
+        )
+        .bind(id.to_string())
+        .bind(excluded_runner.to_string())
+        .execute(pool.pool())
+        .await
+        .map_err(|e| Error::database(format!("failed to requeue job after infrastructure failure: {e}")))?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// Grade a running job as failed after its runner was lost.
     ///
     /// Runner-loss handling must never requeue a `running` row: the original
@@ -766,6 +790,7 @@ impl JobQueries {
             &[],
             timeout_secs,
             gitforge_common::Lane::default(),
+            &[],
         )
         .await
     }
@@ -786,6 +811,7 @@ impl JobQueries {
         step_working_directories: &[Option<String>],
         timeout_secs: u64,
         lane: gitforge_common::Lane,
+        runs_on: &[String],
     ) -> Result<()> {
         let commands_json = serde_json::to_string(commands)
             .map_err(|e| Error::database(format!("failed to encode job commands: {e}")))?;
@@ -796,7 +822,7 @@ impl JobQueries {
         let timeout_secs = i64::try_from(timeout_secs)
             .map_err(|_| Error::invalid_input("job timeout exceeds database range"))?;
         sqlx::query(
-            "UPDATE jobs SET commands = ?, image = ?, workspace_path = ?, container_working_dir = ?, working_dir = ?, step_working_directories = ?, timeout_secs = ?, lane = ? WHERE id = ?",
+            "UPDATE jobs SET commands = ?, image = ?, workspace_path = ?, container_working_dir = ?, working_dir = ?, step_working_directories = ?, timeout_secs = ?, lane = ?, runs_on = ? WHERE id = ?",
         )
             .bind(commands_json)
             .bind(image)
@@ -806,6 +832,9 @@ impl JobQueries {
             .bind(step_working_directories_json)
             .bind(timeout_secs)
             .bind(lane.as_str())
+            .bind(serde_json::to_string(runs_on).map_err(|e| {
+                Error::database(format!("failed to encode job capability requirements: {e}"))
+            })?)
             .bind(id.to_string())
             .execute(pool.pool())
             .await

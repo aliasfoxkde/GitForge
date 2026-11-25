@@ -656,6 +656,11 @@ impl Pool {
             "ALTER TABLE runners ADD COLUMN pause_generation INTEGER NOT NULL DEFAULT 0",
         )
         .await?;
+        execute_tolerating_duplicate(
+            &self.pool,
+            "ALTER TABLE runners ADD COLUMN labels TEXT NOT NULL DEFAULT '[]'",
+        )
+        .await?;
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS runner_drain_receipts (runner_id TEXT PRIMARY KEY REFERENCES runners(id) ON DELETE CASCADE, generation INTEGER NOT NULL, active_job_ids TEXT NOT NULL, owned_container_ids TEXT NOT NULL, acknowledged_at TEXT NOT NULL)",
         )
@@ -743,6 +748,7 @@ impl Pool {
                 step_working_directories TEXT NOT NULL DEFAULT '[]',
                 working_dir TEXT,
                 timeout_secs INTEGER NOT NULL DEFAULT 300,
+                runs_on TEXT NOT NULL DEFAULT '[]',
                 result_json TEXT,
                 FOREIGN KEY (pipeline_run_id) REFERENCES pipeline_runs(id),
                 FOREIGN KEY (runner_id) REFERENCES runners(id)
@@ -781,6 +787,10 @@ impl Pool {
             // job is assigned; surfaced in queue status so a queued job
             // explains its wait instead of just reading 'queued'.
             "ALTER TABLE jobs ADD COLUMN deferred_reason TEXT",
+            // Capability requirements (DRS-505): JSON array of runner labels
+            // a job requires. '[]' matches every runner, keeping pre-505
+            // rows dispatchable unchanged.
+            "ALTER TABLE jobs ADD COLUMN runs_on TEXT NOT NULL DEFAULT '[]'",
         ] {
             execute_tolerating_duplicate(&self.pool, statement).await?;
         }

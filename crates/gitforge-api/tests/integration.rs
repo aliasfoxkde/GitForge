@@ -138,6 +138,7 @@ fn webhook_job(needs: Vec<String>, timeout: Option<&str>) -> JobDefinition {
         cache: None,
         lane: Default::default(),
         fault: None,
+        runs_on: Vec::new(),
     }
 }
 
@@ -2134,6 +2135,7 @@ async fn test_api_webhook_trigger_success() {
             cache: None,
             lane: Default::default(),
             fault: None,
+            runs_on: Vec::new(),
         }],
     };
     let pipeline = gitforge_db::models::Pipeline {

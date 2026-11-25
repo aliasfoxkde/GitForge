@@ -233,6 +233,12 @@ async fn register_runner(
 
     let mut runner = gitforge_db::models::Runner::new(name, rt, capacity);
     runner.storage_domain = storage_domain;
+    runner.labels = payload["labels"].as_array().map_or_default(|items| {
+        items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect()
+    });
 
     // Registration keys on the runner's stable name: a restart adopts the
     // existing row (200 with the adopted id) instead of minting a duplicate
