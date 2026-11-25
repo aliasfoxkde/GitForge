@@ -193,7 +193,7 @@ Files to inspect first:
 - `crates/gitforge-core/src/repo.rs`
 - `crates/gitforge-core/src/storage.rs`
 - `crates/gitforge-db/src/models/repo.rs`
-- `crates/gitforge-db/src/queries.rs`
+- `crates/gitforge-db/src/queries/` (modular: shared, repo, user, ssh_key, pipeline, pipeline_run, job, runner, event, review, trigger, stats, refresh_token)
 - `crates/gitforge-api/src/routes/repo.rs`
 
 Problem:
@@ -243,7 +243,7 @@ Files to inspect first:
 - `crates/gitforge-runner/src/agent.rs`
 - `crates/gitforge-runner/src/executor.rs`
 - `crates/gitforge-db/src/models/job.rs`
-- `crates/gitforge-db/src/queries.rs`
+- `crates/gitforge-db/src/queries/` (modular: shared, repo, user, ssh_key, pipeline, pipeline_run, job, runner, event, review, trigger, stats, refresh_token)
 - `crates/gitforge-api/src/routes/ci.rs`
 - `crates/gitforge-storage/src/job_logs.rs`
 
@@ -334,7 +334,7 @@ Goal: make schema evolution auditable and prevent panics on malformed data.
 Files to inspect first:
 
 - `crates/gitforge-db/src/connection.rs`
-- `crates/gitforge-db/src/queries.rs`
+- `crates/gitforge-db/src/queries/` (modular: shared, repo, user, ssh_key, pipeline, pipeline_run, job, runner, event, review, trigger, stats, refresh_token)
 - `crates/gitforge-db/src/models/*.rs`
 - `crates/gitforge-db/tests/integration.rs`
 
