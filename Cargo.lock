@@ -133,7 +133,6 @@ dependencies = [
  "gitforge-api",
  "gitforge-common",
  "gitforge-db",
- "gitforge-events",
  "gitforge-process",
  "gitforge-storage",
  "reqwest",
@@ -1335,7 +1334,6 @@ dependencies = [
  "gitforge-common",
  "gitforge-core",
  "gitforge-db",
- "gitforge-events",
  "gitforge-metrics",
  "gitforge-review",
  "gitforge-scheduler",
@@ -1367,7 +1365,6 @@ dependencies = [
  "async-trait",
  "bytes",
  "clap",
- "futures",
  "gitforge-process",
  "nix",
  "serde",
@@ -1398,13 +1395,8 @@ dependencies = [
 name = "gitforge-ci"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "async-trait",
  "chrono",
- "futures",
  "gitforge-common",
- "gitforge-db",
- "gitforge-events",
  "lazy_static",
  "serde",
  "serde_json",
@@ -1445,15 +1437,12 @@ dependencies = [
 name = "gitforge-common"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "async-trait",
  "bcrypt",
  "chrono",
  "serde",
  "serde_json",
  "serde_yaml",
  "thiserror 2.0.21",
- "tracing",
  "uuid",
 ]
 
@@ -1461,19 +1450,14 @@ dependencies = [
 name = "gitforge-core"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "bytes",
  "chrono",
  "futures",
  "git2",
  "gitforge-common",
- "gitforge-db",
- "gitforge-events",
- "hex",
  "libc",
  "serde",
- "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -1485,7 +1469,6 @@ dependencies = [
 name = "gitforge-db"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "chrono",
  "futures",
  "gitforge-common",
@@ -1504,7 +1487,6 @@ dependencies = [
 name = "gitforge-events"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "chrono",
  "futures",
@@ -1531,8 +1513,6 @@ dependencies = [
  "serde_yaml",
  "sha2",
  "tempfile",
- "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
@@ -1564,7 +1544,6 @@ name = "gitforge-process"
 version = "0.1.0"
 dependencies = [
  "libc",
- "thiserror 2.0.21",
  "tokio",
  "tokio-test",
  "tracing",
@@ -1615,11 +1594,9 @@ dependencies = [
 name = "gitforge-sandbox"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "bollard",
  "chrono",
- "futures",
  "futures-util",
  "gitforge-common",
  "rustix",
@@ -1666,7 +1643,6 @@ dependencies = [
  "axum",
  "bytes",
  "chrono",
- "futures",
  "gitforge-common",
  "hex",
  "reqwest",

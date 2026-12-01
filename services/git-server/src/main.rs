@@ -42,8 +42,6 @@ struct AppState {
     http_client: reqwest::Client,
     dead_letter_pool: Option<Arc<Pool>>,
     shutdown_flag: Arc<AtomicBool>,
-    /// Max concurrent retry tasks to prevent unbounded task accumulation.
-    retry_limit: Arc<tokio::sync::Semaphore>,
 }
 
 /// Process-level semaphore capping concurrent retry tasks.
@@ -140,9 +138,6 @@ async fn main() -> anyhow::Result<()> {
     // Shutdown flag for background loops
     let shutdown_flag = Arc::new(AtomicBool::new(false));
 
-    // Cap concurrent retry tasks to prevent unbounded accumulation during
-    // sustained DB outages.
-    let retry_limit = Arc::new(tokio::sync::Semaphore::new(100));
     let state = AppState {
         http_handler,
         storage: storage.clone(),
@@ -152,7 +147,6 @@ async fn main() -> anyhow::Result<()> {
         http_client: ci_http_client(),
         dead_letter_pool: saved_db_pool.clone(),
         shutdown_flag: shutdown_flag.clone(),
-        retry_limit: retry_limit.clone(),
     };
 
     if state.ci_trigger_url.is_none() || state.ci_trigger_token.is_none() {
@@ -762,10 +756,7 @@ fn read_dead_letter_max_duration_from_env() -> std::time::Duration {
 ///
 /// Runs once per hour while the git-server process is alive. Errors are
 /// logged and retried on the next pass — the task never stops the server.
-async fn dead_letter_cleanup_loop(
-    pool: Arc<gitforge_db::Pool>,
-    shutdown: Arc<AtomicBool>,
-) {
+async fn dead_letter_cleanup_loop(pool: Arc<gitforge_db::Pool>, shutdown: Arc<AtomicBool>) {
     const PURGE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600); // 1 hour
     const PURGE_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 86400); // 30 days
 
@@ -853,7 +844,12 @@ async fn persist_ci_trigger(
                     // semaphore. The permit guard is moved into the spawned task
                     // so it is released when the task completes (success, failure,
                     // or dead-letter expiry), allowing the next retry to proceed.
-                    let permit = RETRY_LIMIT.acquire().await.unwrap();
+                    let Ok(permit) = RETRY_LIMIT.acquire().await else {
+                        tracing::error!(
+                            "retry semaphore closed; cannot spawn background redelivery"
+                        );
+                        return Err(attempt);
+                    };
                     tokio::spawn(async move {
                         let _permit = permit; // guard: drop releases permit
                         let deadline = std::time::Instant::now() + max_duration;

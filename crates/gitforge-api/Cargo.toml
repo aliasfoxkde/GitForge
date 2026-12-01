@@ -9,7 +9,6 @@ license.workspace = true
 gitforge-common = { path = "../gitforge-common" }
 gitforge-core = { path = "../gitforge-core" }
 gitforge-db = { path = "../gitforge-db" }
-gitforge-events = { path = "../gitforge-events" }
 gitforge-ci = { path = "../gitforge-ci" }
 gitforge-scheduler = { path = "../gitforge-scheduler" }
 gitforge-storage = { path = "../gitforge-storage" }

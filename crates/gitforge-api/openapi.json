@@ -1,0 +1,927 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "GitForge API",
+    "version": "1.0.0",
+    "description": "Self-hosted Git platform with CI/CD. Public routes (health, auth, docs) live at the root; protected routes are mounted under /api.",
+    "contact": {
+      "name": "GitForge Team",
+      "email": "support@gitforge.dev"
+    },
+    "license": {
+      "name": "MIT",
+      "url": "https://opensource.org/licenses/MIT"
+    }
+  },
+  "servers": [
+    {
+      "url": "/",
+      "description": "Local server"
+    }
+  ],
+  "tags": [
+    {
+      "name": "health",
+      "description": "Health check and metrics"
+    },
+    {
+      "name": "auth",
+      "description": "Authentication status and login"
+    },
+    {
+      "name": "repos",
+      "description": "Repository management"
+    },
+    {
+      "name": "ci",
+      "description": "CI/CD pipelines and jobs"
+    },
+    {
+      "name": "users",
+      "description": "Administrative user management"
+    },
+    {
+      "name": "runners",
+      "description": "Runner management"
+    },
+    {
+      "name": "artifacts",
+      "description": "Artifact management"
+    },
+    {
+      "name": "review",
+      "description": "AI code review runs and findings"
+    }
+  ],
+  "paths": {
+    "/health": {
+      "get": {
+        "operationId": "checkservicehealth",
+        "tags": [
+          "health"
+        ],
+        "summary": "Check service health",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/login": {
+      "post": {
+        "operationId": "authenticateandobtainatoken",
+        "tags": [
+          "auth"
+        ],
+        "summary": "Authenticate and obtain a token",
+        "responses": {
+          "200": {
+            "description": "Created"
+          }
+        }
+      }
+    },
+    "/auth/refresh": {
+      "post": {
+        "operationId": "refreshanauthenticationtoken",
+        "tags": [
+          "auth"
+        ],
+        "summary": "Refresh an authentication token",
+        "responses": {
+          "200": {
+            "description": "Created"
+          }
+        }
+      }
+    },
+    "/auth/logout": {
+      "post": {
+        "operationId": "logoutandinvalidatethesession",
+        "tags": [
+          "auth"
+        ],
+        "summary": "Log out and invalidate the session",
+        "responses": {
+          "200": {
+            "description": "Created"
+          }
+        }
+      }
+    },
+    "/auth/status": {
+      "get": {
+        "operationId": "checkauthenticationstatus",
+        "tags": [
+          "auth"
+        ],
+        "summary": "Check authentication status",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/repos": {
+      "get": {
+        "operationId": "listrepositories",
+        "tags": [
+          "repos"
+        ],
+        "summary": "List repositories",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RepoResponse"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "createarepository",
+        "tags": [
+          "repos"
+        ],
+        "summary": "Create a repository",
+        "responses": {
+          "200": {
+            "description": "Created"
+          }
+        }
+      }
+    },
+    "/api/repos/{id}": {
+      "get": {
+        "operationId": "getarepository",
+        "tags": [
+          "repos"
+        ],
+        "summary": "Get a repository",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepoResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deletearepository",
+        "tags": [
+          "repos"
+        ],
+        "summary": "Delete a repository",
+        "responses": {
+          "200": {
+            "description": "Deleted"
+          }
+        }
+      }
+    },
+    "/api/repos/{owner}/{repo}/policy": {
+      "get": {
+        "operationId": "getrepositoryrefpolicy",
+        "tags": [
+          "repos"
+        ],
+        "summary": "Get repository ref policy",
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "updaterepositoryrefpolicy",
+        "tags": [
+          "repos"
+        ],
+        "summary": "Update repository ref policy",
+        "responses": {
+          "200": {
+            "description": "Updated"
+          }
+        }
+      }
+    },
+    "/api/repos/{owner}/{repo}/commits/{sha}/status": {
+      "get": {
+        "operationId": "getcommitstatus",
+        "tags": [
+          "repos"
+        ],
+        "summary": "Get commit status",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/users/{id}/role": {
+      "patch": {
+        "operationId": "updateausersrole",
+        "tags": [
+          "users"
+        ],
+        "summary": "Update a user's role",
+        "responses": {
+          "200": {
+            "description": "Updated"
+          }
+        }
+      }
+    },
+    "/api/pipelines": {
+      "get": {
+        "operationId": "listpipelines",
+        "tags": [
+          "ci"
+        ],
+        "summary": "List pipelines",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "createapipeline",
+        "tags": [
+          "ci"
+        ],
+        "summary": "Create a pipeline",
+        "responses": {
+          "200": {
+            "description": "Created"
+          }
+        }
+      }
+    },
+    "/api/pipelines/{id}": {
+      "get": {
+        "operationId": "getapipeline",
+        "tags": [
+          "ci"
+        ],
+        "summary": "Get a pipeline",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteapipeline",
+        "tags": [
+          "ci"
+        ],
+        "summary": "Delete a pipeline",
+        "responses": {
+          "200": {
+            "description": "Deleted"
+          }
+        }
+      }
+    },
+    "/api/pipelines/{id}/runs": {
+      "post": {
+        "operationId": "triggerapipelinerun",
+        "tags": [
+          "ci"
+        ],
+        "summary": "Trigger a pipeline run",
+        "responses": {
+          "200": {
+            "description": "Created"
+          }
+        }
+      }
+    },
+    "/api/pipeline-runs/{id}": {
+      "get": {
+        "operationId": "getapipelinerun",
+        "tags": [
+          "ci"
+        ],
+        "summary": "Get a pipeline run",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PipelineRunResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/pipeline-runs/{id}/jobs": {
+      "get": {
+        "operationId": "listjobsforapipelinerun",
+        "tags": [
+          "ci"
+        ],
+        "summary": "List jobs for a pipeline run",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/JobResponse"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/jobs/{id}": {
+      "get": {
+        "operationId": "getajob",
+        "tags": [
+          "ci"
+        ],
+        "summary": "Get a job",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runners": {
+      "get": {
+        "operationId": "listrunners",
+        "tags": [
+          "runners"
+        ],
+        "summary": "List runners",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RunnerResponse"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "registerarunner",
+        "tags": [
+          "runners"
+        ],
+        "summary": "Register a runner",
+        "responses": {
+          "200": {
+            "description": "Created"
+          }
+        },
+        "security": []
+      }
+    },
+    "/api/runners/{id}": {
+      "get": {
+        "operationId": "getarunner",
+        "tags": [
+          "runners"
+        ],
+        "summary": "Get a runner",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunnerResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deletearunner",
+        "tags": [
+          "runners"
+        ],
+        "summary": "Delete a runner",
+        "responses": {
+          "200": {
+            "description": "Deleted"
+          }
+        }
+      }
+    },
+    "/api/artifacts": {
+      "get": {
+        "operationId": "listartifacts",
+        "tags": [
+          "artifacts"
+        ],
+        "summary": "List artifacts",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ArtifactResponse"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/artifacts/{id}": {
+      "get": {
+        "operationId": "getanartifact",
+        "tags": [
+          "artifacts"
+        ],
+        "summary": "Get an artifact",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArtifactResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteanartifact",
+        "tags": [
+          "artifacts"
+        ],
+        "summary": "Delete an artifact",
+        "responses": {
+          "200": {
+            "description": "Deleted"
+          }
+        }
+      }
+    },
+    "/api/artifacts/{id}/content": {
+      "get": {
+        "operationId": "getartifactcontent",
+        "tags": [
+          "artifacts"
+        ],
+        "summary": "Get artifact content",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/review-runs": {
+      "post": {
+        "operationId": "submitareviewrun",
+        "tags": [
+          "review"
+        ],
+        "summary": "Submit a review run",
+        "responses": {
+          "200": {
+            "description": "Created"
+          }
+        }
+      }
+    },
+    "/api/review-runs/{id}": {
+      "get": {
+        "operationId": "getareviewrun",
+        "tags": [
+          "review"
+        ],
+        "summary": "Get a review run",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/review-runs/{id}/findings": {
+      "get": {
+        "operationId": "listreviewfindings",
+        "tags": [
+          "review"
+        ],
+        "summary": "List review findings",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/webhook/trigger/{pipeline_id}": {
+      "post": {
+        "operationId": "triggerapipelineviawebhook",
+        "tags": [
+          "ci"
+        ],
+        "summary": "Trigger a pipeline via webhook",
+        "responses": {
+          "200": {
+            "description": "Created"
+          }
+        }
+      }
+    },
+    "/api/pipeline-runs": {
+      "get": {
+        "operationId": "listpipelineruns",
+        "tags": [
+          "ci"
+        ],
+        "summary": "List pipeline runs",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/pipeline-runs/{id}/rerun": {
+      "post": {
+        "operationId": "rerunapipelinerun",
+        "tags": [
+          "ci"
+        ],
+        "summary": "Rerun a pipeline run",
+        "responses": {
+          "200": {
+            "description": "Created"
+          }
+        }
+      }
+    },
+    "/api/jobs/{id}/logs": {
+      "get": {
+        "operationId": "getjoblogs",
+        "tags": [
+          "ci"
+        ],
+        "summary": "Get job logs",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/jobs/{id}/cancel": {
+      "post": {
+        "operationId": "cancelajob",
+        "tags": [
+          "ci"
+        ],
+        "summary": "Cancel a job",
+        "responses": {
+          "200": {
+            "description": "Created"
+          }
+        }
+      }
+    },
+    "/api/jobs": {
+      "post": {
+        "operationId": "submitajob",
+        "tags": [
+          "ci"
+        ],
+        "summary": "Submit a job",
+        "responses": {
+          "200": {
+            "description": "Created"
+          }
+        }
+      }
+    },
+    "/api/ssh-keys": {
+      "get": {
+        "operationId": "listsshkeys",
+        "tags": [
+          "repos"
+        ],
+        "summary": "List SSH keys",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "createansshkey",
+        "tags": [
+          "repos"
+        ],
+        "summary": "Create an SSH key",
+        "responses": {
+          "200": {
+            "description": "Created"
+          }
+        }
+      }
+    },
+    "/api/ssh-keys/{id}": {
+      "delete": {
+        "operationId": "deleteansshkey",
+        "tags": [
+          "repos"
+        ],
+        "summary": "Delete an SSH key",
+        "responses": {
+          "200": {
+            "description": "Deleted"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "HealthResponse": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "timestamp": {
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          }
+        }
+      },
+      "RepoResponse": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "owner_id": {
+            "type": "string"
+          },
+          "visibility": {
+            "type": "string"
+          },
+          "git_path": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        }
+      },
+      "PipelineRunResponse": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "pipeline_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "commit_hash": {
+            "type": "string"
+          },
+          "triggered_by": {
+            "type": "string"
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "finished_at": {
+            "type": "string"
+          },
+          "error": {
+            "type": "string"
+          }
+        }
+      },
+      "JobResponse": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "runner_id": {
+            "type": "string"
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "finished_at": {
+            "type": "string"
+          }
+        }
+      },
+      "RunnerResponse": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "capacity": {
+            "type": "integer"
+          },
+          "storage_domain": {
+            "type": "string"
+          },
+          "last_heartbeat": {
+            "type": "string"
+          }
+        }
+      },
+      "ArtifactResponse": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "job_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "checksum": {
+            "type": "string"
+          },
+          "size_bytes": {
+            "type": "integer"
+          },
+          "created_at": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

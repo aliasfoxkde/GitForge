@@ -85,4 +85,9 @@ workspaces/
 # the systemd units; they are build artifacts recoverable from the commit
 # they were built from, never source.
 releases/
-openapi.json
+# The API crate's openapi.json IS source (it backs the tests); only a
+# root-level generated spec is an artifact.
+/openapi.json
+
+# Scratch/temp dirs kept in the repo but never tracked.
+tmp/

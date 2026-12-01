@@ -36,3 +36,18 @@ workspace workloads on the coordinator.
 
 Project-specific workflow details live in the repository manifests, scripts,
 and `.github` workflows; consult those sources before copying commands here.
+
+## Workspaces, temp files, and git tracking
+
+Keep all changes in the repo and sync with Git so everything has history:
+
+- Track everything that is source, docs, plans, specs, CI/workflow files, and
+  new source modules. Do not leave real work as untracked files.
+- Temp/scratch/generated artifacts (build outputs, logs, caches, temp dirs,
+  archive dumps) stay in the repo but are git-ignored, not tracked.
+- Worktrees live inside the project directory (not ad-hoc locations outside it),
+  so reference, resume/restore, and storage constraints stay grouped and
+  connected. Clean them up deliberately rather than leaving them stranded.
+- Treat `local/`, `planning/`, `docs/analysis/`, `lean/`, and `docs/` as
+  first-class repo content (they carry the plan and audit history). Temp dirs
+  (`tmp/`, `temp/`, generated dumps) are git-ignored, not tracked.

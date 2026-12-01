@@ -2736,7 +2736,7 @@ impl Scheduler {
                 pipeline_run_id,
                 runner_id,
                 success: outcome.success(),
-                outcome: outcome,
+                outcome,
             });
         }
         Ok(())

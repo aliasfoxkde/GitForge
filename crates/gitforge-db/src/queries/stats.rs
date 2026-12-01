@@ -4,13 +4,10 @@
 
 //! [domain] query implementations.
 
-use crate::connection::{acquire_timed, begin_immediate};
-use crate::models::*;
 use crate::Pool;
+use chrono::Utc;
 use gitforge_common::{Error, Result};
 use sqlx::Row;
-use chrono::{DateTime, Utc};
-use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DashboardStats {

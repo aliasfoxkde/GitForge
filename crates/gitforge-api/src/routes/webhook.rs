@@ -244,7 +244,7 @@ async fn trigger_pipeline(
             StatusCode::BAD_REQUEST,
             Json(WebhookTriggerResponse {
                 success: false,
-                message: format!("Invalid payload: {}", e),
+                message: format!("Invalid payload: {e}"),
                 pipeline_id: None,
             }),
         )

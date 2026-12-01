@@ -290,6 +290,7 @@ mod tests {
             volumes: Vec::new(),
             cache: None,
             lane: Default::default(),
+            retry: None,
             fault: None,
         }
     }

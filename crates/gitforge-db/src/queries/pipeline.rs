@@ -4,16 +4,13 @@
 
 //! [domain] query implementations.
 
-use crate::connection::{acquire_timed, begin_immediate};
+use crate::connection::begin_immediate;
 use crate::models::*;
-use crate::Pool;
-use gitforge_common::{Error, Result};
-use sqlx::Row;
-use chrono::{DateTime, Utc};
-use uuid::Uuid;
 use crate::queries::shared::*;
+use crate::Pool;
+use chrono::Utc;
+use gitforge_common::{Error, Result};
 use gitforge_common::{PipelineId, PipelineRunId, RepoId};
-
 
 pub struct PipelineQueries;
 

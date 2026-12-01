@@ -3078,7 +3078,7 @@ async fn run_scheduler_event_consumer(
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
             Err(_) => break,
         };
-        let (job_id, pipeline_run_id, runner_id, success, outcome) = match event {
+        let (job_id, pipeline_run_id, runner_id, _success, outcome) = match event {
             SchedulerEvent::JobAssigned {
                 job_id,
                 runner_id,
@@ -7109,7 +7109,7 @@ jobs:
         let (pool, repo_id) = test_pool_with_repository("/tmp/gated-repo".to_string()).await;
         let pipeline_id = gitforge_common::PipelineId::new();
         let definition = gated_definition(Some(
-            r#"[[ "$CI_CHANGE_INCLUDE_CODE" == "1" ]]"#.to_string(),
+            r#"files_changed() > 0"#.to_string(),
         ));
         let run = gated_run(&pool, repo_id, pipeline_id, &definition).await;
         let event = PipelineTriggerEvent::new(
@@ -7134,7 +7134,7 @@ jobs:
             "success": true,
             "exit_code": 0,
             "step_results": [
-                {"exit_code": 0, "stdout": "CI_CHANGE_INCLUDE_CODE=1\n", "stderr": ""}
+                {"exit_code": 0, "stdout": "CI_CHANGE_INCLUDE_CODE=1\nCI_CHANGE_FILE_COUNT=1\n", "stderr": ""}
             ],
             "artifacts": []
         })
@@ -7183,7 +7183,7 @@ jobs:
         let (pool, repo_id) = test_pool_with_repository("/tmp/gated-repo".to_string()).await;
         let pipeline_id = gitforge_common::PipelineId::new();
         let definition = gated_definition(Some(
-            r#"[[ "$CI_CHANGE_INCLUDE_CODE" == "1" ]]"#.to_string(),
+            r#"files_changed() > 0"#.to_string(),
         ));
         let run = gated_run(&pool, repo_id, pipeline_id, &definition).await;
         let event = PipelineTriggerEvent::new(

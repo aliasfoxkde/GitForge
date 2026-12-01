@@ -1,25 +1,19 @@
-use crate::connection::{acquire_timed, begin_immediate};
+use crate::connection::begin_immediate;
 use crate::Pool;
-use crate::queries::shared::*;
-use gitforge_common::{
-    Error, JobId, JobStatus, PipelineId, PipelineRunId, RepoId, Result, RunnerId, SshKeyId,
-    UserId,
-};
 use chrono::{DateTime, Utc};
-use sqlx::Row;
+use gitforge_common::{Error, JobId, PipelineId, PipelineRunId, RepoId, Result, RunnerId, UserId};
 use uuid::Uuid;
 
-
 #[cfg(test)]
+// The queries/tests.rs module is itself `tests`; the inner `mod tests` is
+// the test suite container, not a nested module - allow the name-collision lint.
+#[allow(clippy::module_inception)]
 mod tests {
     use super::*;
-use crate::queries::*;
-use crate::queries::refresh_token::RefreshTokenRow;
-use crate::queries::pipeline_run::{CommitRunStatus, RequiredCheckStatus};
-use crate::queries::review::{ReviewRun, ReviewFinding, NewReviewRun, NewReviewFinding, CreateOrGetReviewRun, FindingInsertOutcome};
-use crate::queries::job::JobLogChunk;
-use crate::queries::runner::{RunnerDrainReceipt, RunnerRetirement, RunnerRegistration};
-use crate::queries::stats::DashboardStats;
+    use crate::queries::pipeline_run::{CommitRunStatus, RequiredCheckStatus};
+    use crate::queries::runner::{RunnerRegistration, RunnerRetirement};
+    use crate::queries::stats::DashboardStats;
+    use crate::queries::*;
 
     /// Seed the FK chain (owner → repo → pipeline → run) so tests can
     /// insert job rows under a valid parent.

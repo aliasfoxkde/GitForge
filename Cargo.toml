@@ -49,7 +49,6 @@ unsafe_op_in_unsafe_fn = "warn"
 [workspace.dependencies]
 # Async runtime
 tokio = { version = "1.40", features = ["full"] }
-tokio-util = { version = "0.7", features = ["codec", "io"] }
 
 # Web framework
 axum = "0.8"
@@ -88,9 +87,6 @@ hex = "0.4"
 # HTTP client
 reqwest = { version = "0.13", features = ["json"] }
 
-# Docker client
-bollard = "0.21"
-
 # JWT
 jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }
 
@@ -102,7 +98,6 @@ git2 = "0.21"
 
 # Utils
 lazy_static = "1.4"
-hostname = "0.3"
 tempfile = "3"
 
 # CLI

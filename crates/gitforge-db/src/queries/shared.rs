@@ -6,9 +6,6 @@
 //!
 //! This module provides real SQLite query implementations for all database operations.
 
-use crate::connection::{acquire_timed, begin_immediate};
-use crate::models::JobStatus;
-use crate::Pool;
 use chrono::{DateTime, Utc};
 use gitforge_common::{
     Error, JobId, PipelineId, PipelineRunId, RepoId, Result, RunnerId, SshKeyId, UserId,
@@ -105,7 +102,10 @@ where
     persist_with_retry_ctx("unattributed", operation).await
 }
 
-pub fn parse_timestamp_column(row: &sqlx::sqlite::SqliteRow, column: &str) -> Result<DateTime<Utc>> {
+pub fn parse_timestamp_column(
+    row: &sqlx::sqlite::SqliteRow,
+    column: &str,
+) -> Result<DateTime<Utc>> {
     let value: String = row
         .try_get(column)
         .map_err(|error| Error::database(format!("missing {column} column: {error}")))?;

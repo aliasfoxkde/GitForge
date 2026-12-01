@@ -556,6 +556,7 @@ jobs:
             volumes: Vec::new(),
             cache: None,
             lane: Default::default(),
+            retry: None,
             fault: None,
         };
         assert!(job.has_dependencies());
@@ -571,6 +572,7 @@ jobs:
             volumes: Vec::new(),
             cache: None,
             lane: Default::default(),
+            retry: None,
             fault: None,
         };
         assert!(!job2.has_dependencies());
