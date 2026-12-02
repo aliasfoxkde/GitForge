@@ -7108,9 +7108,7 @@ jobs:
     async fn test_completed_receipt_feeds_the_skip_environment() {
         let (pool, repo_id) = test_pool_with_repository("/tmp/gated-repo".to_string()).await;
         let pipeline_id = gitforge_common::PipelineId::new();
-        let definition = gated_definition(Some(
-            r#"files_changed() > 0"#.to_string(),
-        ));
+        let definition = gated_definition(Some(r#"files_changed() > 0"#.to_string()));
         let run = gated_run(&pool, repo_id, pipeline_id, &definition).await;
         let event = PipelineTriggerEvent::new(
             pipeline_id,
@@ -7182,9 +7180,7 @@ jobs:
     async fn test_skipped_jobs_get_a_durable_row() {
         let (pool, repo_id) = test_pool_with_repository("/tmp/gated-repo".to_string()).await;
         let pipeline_id = gitforge_common::PipelineId::new();
-        let definition = gated_definition(Some(
-            r#"files_changed() > 0"#.to_string(),
-        ));
+        let definition = gated_definition(Some(r#"files_changed() > 0"#.to_string()));
         let run = gated_run(&pool, repo_id, pipeline_id, &definition).await;
         let event = PipelineTriggerEvent::new(
             pipeline_id,
