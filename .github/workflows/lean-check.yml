@@ -26,7 +26,8 @@ jobs:
 
       - name: Install elan (Lean toolchain manager)
         run: |
-          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/install.sh | sh -s -- -y 2>/dev/null || true
+          set -euo pipefail
+          curl -sSfL https://elan.lean-lang.org/elan-init.sh | sh -s -- -y
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
       - name: Install Lean 4.19.0
