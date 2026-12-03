@@ -300,7 +300,7 @@ control-plane/runner route is migrated and qualified.
 
 ## 2026-12-03
 
-### Completed: PR #383 CI-failure remediation (3 fixes, 2 commits)
+### Completed: PR #383 CI-failure remediation (4 fixes, 3 commits) + gap-analysis P3 sweep
 
 **Commit 7315911c — `fix(ci): detect corrupt object cache; bump 2 advisories; record exceptions`:**
 
@@ -335,6 +335,12 @@ supply-chain/config.toml | +2 −2  (curve25519-dalek 5.0.0 → 5.1.0, pin-proje
   backlog is pre-existing drift; the exemptions were regenerated only for the two crates this PR
   bumps)
 - Focused test: 1 passed
+**Commit ea529203 — `chore(deps): drop unused thiserror from gitforge-db and gitforge-storage`:**
+
+- Gap analysis 3.3: `thiserror` was declared in both crates but never used in their sources.
+- `Cargo.lock` drops the 2 dead dependency lines; 119 + 29 + 111 + 0 + 0 tests pass (db + storage).
+- Verified `bollard` (sandbox, used), `hostname` and `tokio-util` (already gone); `thiserror` was the only real dead dep.
+
 - CI on PR #383 (2026-12-03): `Format`, `Clippy`, `Test`, `Test (Serialized)`, `Build`, `Coverage`,
   `Security Audit`, `Cargo Audit`, `Lint Workflows`, `ShellCheck`, `Rust Security`, `Aegis`,
   `AI Code Review`, `Analyze (rust)`, `Lean Proof Check`, `integration`, `e2e`, `try-merge`,
