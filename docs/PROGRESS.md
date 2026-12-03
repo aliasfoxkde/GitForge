@@ -239,9 +239,12 @@ Subsequent changes are recorded below; no credentials or job assignments were ch
   controlled experiment and does not isolate which workload caused it. Fedora's
   memory PSI was near zero, but its root filesystem was 94% full (121 GiB
   available); keep release/build output bounded there.
-- The CLI selects the Fedora API only when `--server` is passed. Login does not
-  persist that server URL, so pass `--server http://192.168.1.202:42780` on
-  later commands until server URL persistence is fixed and tested.
+- At the audit snapshot, the CLI selected Fedora only when `--server` was
+  passed. The source now persists an explicitly selected server after login.
+  SWARMONE's existing CLI config has since been pointed at Fedora; it contains
+  no access or refresh token. The existing `~/.local/bin/gitforge` symlink was
+  repaired to use this checkout's `target/debug/gitforge`, but that binary was
+  not rebuilt from the latest source changes.
 - The scheduler heartbeat response reports pause state, but the runner currently
   sends a bodyless heartbeat and ignores that response. It cannot submit the new
   generation-scoped drain receipt, so the API may remain at
@@ -264,7 +267,8 @@ mapped; do not delete them based on age or name.
 **Next steps:**
 1. Complete runner-side pause handling and generation-scoped drain receipts,
    with tests proving active jobs and GitForge-owned containers are reported
-   accurately; fix CLI login to persist the selected server URL.
+   accurately. Rebuild/install the CLI from current source and verify successful
+   login persists the selected server URL.
 2. Make the canonical control-plane choice explicit, then configure Fedora's
    runner against that scheduler (or migrate client remotes and API URLs to
    Fedora). Verify with a real task and durable job/container receipt before
