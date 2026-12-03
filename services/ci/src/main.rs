@@ -2184,6 +2184,17 @@ async fn refresh_object_cache(
     run_id: gitforge_common::PipelineRunId,
 ) -> anyhow::Result<()> {
     if tokio::fs::try_exists(cache).await? {
+        // A cache without its object store is corrupt regardless of what
+        // the installed git does with a fetch against it (newer git
+        // recreates the missing objects directory and the fetch succeeds).
+        // Treat it as unusable so the caller falls back to the slow path.
+        let objects = cache.join("objects");
+        if !tokio::fs::try_exists(&objects).await? {
+            anyhow::bail!(
+                "object cache is missing its object store: {}",
+                objects.display()
+            );
+        }
         let mut fetch = tokio::process::Command::new("git");
         fetch
             .arg("-C")
