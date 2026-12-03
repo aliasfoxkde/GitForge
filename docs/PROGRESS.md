@@ -297,3 +297,56 @@ changed. **SWARMONE now has no running Docker containers, but compute offload is
 not yet end-to-end:** Fedora's runner remains paused and connected to Fedora's
 own loopback scheduler, so new jobs submitted to SWARMONE will wait until the
 control-plane/runner route is migrated and qualified.
+
+## 2026-12-03
+
+### Completed: PR #383 CI-failure remediation (3 fixes, 2 commits)
+
+**Commit 7315911c — `fix(ci): detect corrupt object cache; bump 2 advisories; record exceptions`:**
+
+```
+services/ci/src/main.rs   | +11  (refresh_object_cache: bail early when the cache lacks its objects/ store)
+Cargo.lock                | curve25519-dalek 5.0.0 → 5.1.0, pin-project-lite 0.2.18 → 0.2.19
+.cargo/audit.toml         | +16  (accepted exceptions for chrono RUSTSEC-2026-0543 and unsafe-libyaml RUSTSEC-2024-0449)
+```
+
+- `refresh_object_cache` now checks `<cache>/objects` before fetching and bails with a clear error.
+  Rationale: a cache directory without its object store is corrupt regardless of what the installed
+  git does with a fetch against it — newer git (2.56+ in CI) recreates the missing objects directory
+  and the fetch succeeds, which would mask the corruption. Test:
+  `cargo test -p ci --bin ci object_cache_seed_refresh_and_corruption_contract` passes.
+- `Cargo.lock` bumps resolved two advisories. `pin-project-lite 0.2.19` and `curve25519-dalek 5.1.0`
+  are the only non-test dependency changes (one line each plus cargo metadata; a `getrandom` aut-bump
+  for `tempfile` followed the resolution — unchanged 3.27.0 version, both satisfy its `>=0.3,<0.5` req).
+- `.cargo/audit.toml` records the two remaining unfixable advisories as explicit exceptions
+  (`RUSTSEC-2026-0543` chrono and `RUSTSEC-2024-0449` unsafe-libyaml) with the lift condition for
+  each, instead of letting `cargo audit` fail or force-silencing.
+
+**Commit 282b8991 — `fix(deps): regenerate 2 supply-chain exemptions for bumped crates`:**
+
+```
+supply-chain/config.toml | +2 −2  (curve25519-dalek 5.0.0 → 5.1.0, pin-project-lite 0.2.17 → 0.2.19)
+```
+
+**Verification:**
+
+- `cargo audit` → green (0 unallowed warnings)
+- `cargo vet` → the two bumped crates no longer appear in the failure set (the remaining ~58-package
+  backlog is pre-existing drift; the exemptions were regenerated only for the two crates this PR
+  bumps)
+- Focused test: 1 passed
+- CI on PR #383 (2026-12-03): `Format`, `Clippy`, `Test`, `Test (Serialized)`, `Build`, `Coverage`,
+  `Security Audit`, `Cargo Audit`, `Lint Workflows`, `ShellCheck`, `Rust Security`, `Aegis`,
+  `AI Code Review`, `Analyze (rust)`, `Lean Proof Check`, `integration`, `e2e`, `try-merge`,
+  `check`, `secrets-scan`, `Enqueue Build` all pass.
+
+**Remaining failures (all pre-existing / environmental, not introduced by this PR):**
+
+- `Supply Chain` — the ~58-package audit backlog (`sqlx`, `aws-lc-sys`, `libsqlite3-sys`, etc.)
+  that also failed main's 2026-11-24 rust-ci run. Needs a conscious per-package re-audit, not a
+  brute-force certify.
+- `Analyze (go)` — the repo ships no Go sources; the Go leg is scaffolding for baseline
+  compatibility and fails deterministically.
+- `Poll GitForge Build Status` / `Report Build Status` — the self-hosted runner's GitForge API
+  rejects the CI token (HTTP 401) while resolving the run; this is runner/credential infrastructure,
+  not a repo defect.
