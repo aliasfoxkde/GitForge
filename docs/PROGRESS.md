@@ -165,3 +165,131 @@ run `cargo test -p gitforge-api openapi` once the host pressure drops or on the 
 `services/ci/src/main.rs`: the two skip_if test fixtures now use `files_changed() > 0` with the
 `CI_CHANGE_FILE_COUNT=1` receipt (the hardened evaluator rejects the old `CI_CHANGE_INCLUDE_CODE`
 syntax). Verified the fixture code and receipt are in place.
+
+## 2026-12-02
+
+### Completed: Route/OpenAPI/docs drift audit + registration capability check
+
+**Files changed:**
+
+```
+crates/gitforge-api/openapi.json              | +3 paths (pause/resume, jobs artifacts), 1 schema
+crates/gitforge-api/src/routes/runners.rs     | capability check at registration (426)
+crates/gitforge-api/tests/integration.rs      | webhook duplicate-idempotency test uses valid hex hash
+crates/gitforge-cli/src/main.rs               | `runner --pause` / `--resume` flags (client method was already in place)
+scripts/check-route-docs.py                   | exclude non-JSON endpoints (dashboard, metrics) from OpenAPI comparison
+```
+
+**What was done:**
+- Added the missing `POST /api/runners/{id}/pause`, `POST /api/runners/{id}/resume`, and
+  `GET /api/jobs/{id}/artifacts` to `openapi.json`; added the `RunnerPauseResponse` schema and
+  `paused`/`pause_generation` to the `RunnerResponse` schema.
+- Excluded the two non-JSON endpoints (`/dashboard`, `/metrics`) from the route/docs/OpenAPI
+  comparison alongside the swagger-ui/spec-JSON meta routes.
+- Implemented the documented registration contract: a runner registering without the
+  `host-storage-lease-v1` capability now gets `426 Upgrade Required` with
+  `runner_capability_required` (mirrors the scheduler's check). The test suite already encoded
+  this expectation (`register_without_storage_lease_capability_is_rejected`, added in adac699a);
+  it had never passed because the gateway never enforced it.
+- Fixed the webhook concurrency regression introduced by the 2026-12-01 payload validator: the
+  duplicate-idempotency test used `commit_hash: "same-sha"`, which the validator (correctly)
+  rejects as non-hex. The test now uses a 40-char hex hash; the test's intent (concurrent
+  delivery is idempotent) is unchanged.
+- Wired `gitforge runner --pause <id>` / `--resume <id>` so the documented CLI contract is true;
+  the client method (`GitForgeClient::set_runner_paused`) and its mock-server test already
+  existed but were not reachable from the CLI.
+
+**Verification:**
+- `python3 scripts/check-route-docs.py` → "no drift" (source routes: 39, openapi paths: 35, doc endpoints: 39).
+- `cargo test -p gitforge-api` → all test targets green (165 lib + integration suites; 13/13 runners_routes).
+- `cargo test -p gitforge-cli` → 49 passed.
+- `cargo fmt --all -- --check` → clean.
+
+### Compute offload and Docker boundary audit
+
+**Snapshot:** SWARMONE / Fedora, 2026-12-02. The initial inventory was read-only.
+Subsequent changes are recorded below; no credentials or job assignments were changed.
+
+**Observed:**
+- `gitforge` is absent from SWARMONE's `PATH`, but the existing checkout has
+  `target/debug/gitforge`. This explains `-bash: gitforge: command not found`;
+  Docker is unrelated to that shell error.
+- Fedora's GitForge API (`:42780`) and scheduler (`:42781`) health checks respond
+  successfully. Fedora has its own API, CI, Git server, and runner services.
+- Fedora's runner has `~/.config/gitforge/runner.paused` and its established
+  scheduler connection is to Fedora loopback `127.0.0.1:42781`; this does not
+  offload SWARMONE scheduler work.
+- SWARMONE's system GitForge API/CI/Git server/runner units are active. Its live
+  database reports zero pending, queued, assigned, or running jobs at this
+  snapshot. The runners table has no pause/storage-domain columns, and the
+  Fedora and T5500 runners are offline there. The checked-out source now has
+  pause/resume work, but those changes are uncommitted and the deployed schema
+  is older; do not use the source-only route as a live drain control.
+- At the initial snapshot, two containers were running on SWARMONE: `gitforge-local-registry` (10 MiB,
+  0% CPU at sample) and `searxng` (3.4 MiB, 0.22% CPU). Three old GitForge CI
+  containers are in `Created`, not running. Fedora has its own `gf-registry`
+  container. Container block-I/O figures are cumulative over weeks and do not
+  establish current pressure.
+- SWARMONE's initial sample had load average 16.04, swap 18/23 GiB, I/O PSI
+  `full` 54.78% over 10 seconds, and memory PSI `full` about 0.11% over 60
+  seconds. This confirms severe I/O pressure at that moment. After stopping
+  local containers and the runner, a later sample showed I/O PSI `full` 0% over
+  10 seconds (about 0.56% over 60 seconds) and memory PSI `full` 0% over 10
+  seconds. The timing is consistent with pressure easing, but this was not a
+  controlled experiment and does not isolate which workload caused it. Fedora's
+  memory PSI was near zero, but its root filesystem was 94% full (121 GiB
+  available); keep release/build output bounded there.
+- The CLI selects the Fedora API only when `--server` is passed. Login does not
+  persist that server URL, so pass `--server http://192.168.1.202:42780` on
+  later commands until server URL persistence is fixed and tested.
+- The scheduler heartbeat response reports pause state, but the runner currently
+  sends a bodyless heartbeat and ignores that response. It cannot submit the new
+  generation-scoped drain receipt, so the API may remain at
+  `awaiting_runner_receipt` even when the runner has no active jobs. The pause
+  API is therefore not yet a production drain control.
+
+**Decision and rollout gate:** use one scheduler as the authority for each
+project. The target is Fedora GitForge for project/API/Git operations, with
+SWARMONE acting as NAS/storage and coordination only; alternatively keep the
+SWARMONE scheduler and register a Fedora runner to it. Do not mix the two
+independent schedulers or assume a running Fedora runner is connected to
+SWARMONE. The SWARMONE runner and Docker services have now been stopped, but
+this is containment, not a qualified migration: jobs submitted to SWARMONE will
+wait. Before enabling a runner or submitting production work, complete and
+deploy the runner heartbeat/drain receipt path, verify one real project
+workflow on the chosen Fedora path, and settle the canonical Git remote/API
+configuration. Keep old `Created` CI containers until their job receipts are
+mapped; do not delete them based on age or name.
+
+**Next steps:**
+1. Complete runner-side pause handling and generation-scoped drain receipts,
+   with tests proving active jobs and GitForge-owned containers are reported
+   accurately; fix CLI login to persist the selected server URL.
+2. Make the canonical control-plane choice explicit, then configure Fedora's
+   runner against that scheduler (or migrate client remotes and API URLs to
+   Fedora). Verify with a real task and durable job/container receipt before
+   enabling routine work there.
+3. Inventory consumers of the SWARMONE registry (`:5000`) and SearXNG (`:8888`);
+   migrate them or retire those services. The services are currently stopped,
+   with their data retained.
+4. Map the old `Created` CI containers to job receipts before cleanup. Confirm
+   after reboot that SWARMONE still has zero running Docker containers and no
+   runner capable of creating one. Preserve the local-only
+   `local/host-topology.md` instruction.
+
+**Containment result:** SearXNG was stopped with restart policy `no`; its
+container and volumes were retained. The local registry systemd unit and
+SWARMONE runner were then disabled and stopped with non-interactive sudo. The
+registry unit briefly recorded an exit-code failure after an earlier direct
+`docker stop`, but its `ExecStop` and `ExecStopPost` completed successfully;
+the failed unit state was reset and the unit is now inactive/disabled. Its
+NAS-backed registry manifest still exists. The runner received SIGTERM, reported
+`settled=false` during shutdown, then logged `Runner Agent stopped`; the live
+DB had zero pending/queued/assigned/running jobs and containerd showed no running
+tasks. The Docker daemon remains available but `docker ps` is empty. Three old
+GitForge CI containers remain in `Created` state and were intentionally not
+deleted without matching job receipts. Fedora's runner and registry were not
+changed. **SWARMONE now has no running Docker containers, but compute offload is
+not yet end-to-end:** Fedora's runner remains paused and connected to Fedora's
+own loopback scheduler, so new jobs submitted to SWARMONE will wait until the
+control-plane/runner route is migrated and qualified.

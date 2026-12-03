@@ -2191,7 +2191,9 @@ async fn test_api_webhook_trigger_concurrent_duplicate_is_idempotent() {
     let config = webhook_definition(webhook_job(vec![], Some("30s")));
     let (app, pipeline_id, repo_id, token) = webhook_fixture(config).await;
     let uri = format!("/api/webhook/trigger/{pipeline_id}");
-    let body = format!(r#"{{"repo_id":"{repo_id}","commit_hash":"same-sha","branch":"main"}}"#);
+    let body = format!(
+        r#"{{"repo_id":"{repo_id}","commit_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","branch":"main"}}"#
+    );
 
     let request = || {
         Request::builder()

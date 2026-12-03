@@ -417,6 +417,30 @@
         }
       }
     },
+    "/api/jobs/{id}/artifacts": {
+      "get": {
+        "operationId": "getjobartifacts",
+        "tags": [
+          "artifacts"
+        ],
+        "summary": "List artifacts for a job",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ArtifactResponse"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/runners": {
       "get": {
         "operationId": "listrunners",
@@ -483,6 +507,48 @@
         "responses": {
           "200": {
             "description": "Deleted"
+          }
+        }
+      }
+    },
+    "/api/runners/{id}/pause": {
+      "post": {
+        "operationId": "pausearunner",
+        "tags": [
+          "runners"
+        ],
+        "summary": "Pause a runner's scheduling",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunnerPauseResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runners/{id}/resume": {
+      "post": {
+        "operationId": "resumearunner",
+        "tags": [
+          "runners"
+        ],
+        "summary": "Resume a paused runner's scheduling",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunnerPauseResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -891,8 +957,49 @@
           "storage_domain": {
             "type": "string"
           },
+          "paused": {
+            "type": "boolean"
+          },
+          "pause_generation": {
+            "type": "integer"
+          },
           "last_heartbeat": {
             "type": "string"
+          }
+        }
+      },
+      "RunnerPauseResponse": {
+        "type": "object",
+        "properties": {
+          "runner_id": {
+            "type": "string"
+          },
+          "paused": {
+            "type": "boolean"
+          },
+          "pause_generation": {
+            "type": "integer"
+          },
+          "requeued_jobs": {
+            "type": "integer"
+          },
+          "running_jobs": {
+            "type": "integer"
+          },
+          "drain_status": {
+            "type": "string"
+          },
+          "active_job_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "owned_container_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },
