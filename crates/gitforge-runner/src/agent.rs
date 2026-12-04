@@ -3160,6 +3160,9 @@ mod tests {
             register_backoff_secs: 2,
             allow_standalone: false,
             job_heartbeat_interval_secs: 15,
+            capabilities: vec![gitforge_common::HOST_STORAGE_LEASE_CAPABILITY.to_string()],
+            labels: Vec::new(),
+            storage_domain: "default".to_string(),
         };
         assert_eq!(config.name, "custom-runner");
         assert_eq!(config.capacity, 5);
@@ -3426,6 +3429,9 @@ mod tests {
             register_backoff_secs: 1,
             allow_standalone: false,
             job_heartbeat_interval_secs: 15,
+            capabilities: vec![gitforge_common::HOST_STORAGE_LEASE_CAPABILITY.to_string()],
+            labels: Vec::new(),
+            storage_domain: "default".to_string(),
         };
 
         assert_eq!(config.scheduler_url, "http://example.com:8081");
@@ -3569,6 +3575,9 @@ mod tests {
             register_backoff_secs: 1,
             allow_standalone: false,
             job_heartbeat_interval_secs: 15,
+            capabilities: vec![gitforge_common::HOST_STORAGE_LEASE_CAPABILITY.to_string()],
+            labels: Vec::new(),
+            storage_domain: "default".to_string(),
         };
         assert_eq!(config.capacity, 0);
     }
@@ -3663,6 +3672,9 @@ mod tests {
             register_backoff_secs: 1,
             allow_standalone: false,
             job_heartbeat_interval_secs: 15,
+            capabilities: vec![gitforge_common::HOST_STORAGE_LEASE_CAPABILITY.to_string()],
+            labels: Vec::new(),
+            storage_domain: "default".to_string(),
         };
         assert!(config.scheduler_url.contains("user:pass"));
     }
@@ -3700,6 +3712,9 @@ mod tests {
             register_backoff_secs: 1,
             allow_standalone: false,
             job_heartbeat_interval_secs: 15,
+            capabilities: vec![gitforge_common::HOST_STORAGE_LEASE_CAPABILITY.to_string()],
+            labels: Vec::new(),
+            storage_domain: "default".to_string(),
         };
         let agent = RunnerAgent::new(config).await.unwrap();
         assert!(agent.runner.is_none());

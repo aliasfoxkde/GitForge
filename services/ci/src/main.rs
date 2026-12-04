@@ -3380,6 +3380,7 @@ fn execution_plan(
         // it), so carrying it verbatim here is safe: `None` for every job
         // of a flag-off deployment.
         fault: definition.fault,
+        runs_on: Vec::new(),
     }
 }
 
@@ -3847,6 +3848,7 @@ fn create_default_pipeline(repo_id: &str) -> PipelineDefinition {
                 cache: None,
                 lane: Default::default(),
                 fault: None,
+                runs_on: Vec::new(),
             },
             JobDefinition {
                 name: "test".to_string(),
@@ -3867,6 +3869,7 @@ fn create_default_pipeline(repo_id: &str) -> PipelineDefinition {
                 cache: None,
                 lane: Default::default(),
                 fault: None,
+                runs_on: Vec::new(),
             },
         ],
     }
@@ -3985,6 +3988,7 @@ mod tests {
             cache: None,
             lane: Default::default(),
             fault: None,
+            runs_on: Vec::new(),
         };
         definition
             .env
@@ -4935,6 +4939,7 @@ mod tests {
             cache: None,
             lane: Default::default(),
             fault: None,
+            runs_on: Vec::new(),
         };
         let definition = PipelineDefinition {
             name: "planning-test".to_string(),
@@ -5179,6 +5184,7 @@ mod tests {
             cache: None,
             lane: Default::default(),
             fault: None,
+            runs_on: Vec::new(),
         };
         let definition = PipelineDefinition {
             name: "stall-test".to_string(),
@@ -6527,6 +6533,7 @@ jobs:
             cache: None,
             lane: Default::default(),
             fault: None,
+            runs_on: Vec::new(),
         };
         PipelineDefinition {
             name: "push-base-pipeline".to_string(),
@@ -7058,6 +7065,7 @@ jobs:
                     cache: None,
                     lane: Default::default(),
                     fault: None,
+                    runs_on: Vec::new(),
                 },
                 JobDefinition {
                     name: "clippy".to_string(),
@@ -7072,6 +7080,7 @@ jobs:
                     cache: None,
                     lane: Default::default(),
                     fault: None,
+                    runs_on: Vec::new(),
                 },
             ],
         }
