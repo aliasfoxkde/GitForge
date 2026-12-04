@@ -450,6 +450,137 @@ async fn test_database_durable_job_lease_fences_replay() {
 }
 
 #[tokio::test]
+async fn test_database_batch_log_append_is_atomic_and_fenced() {
+    let pool = Pool::memory().await.unwrap();
+    pool.migrate().await.unwrap();
+
+    let user = User::new(
+        "owner".to_string(),
+        "owner@example.com".to_string(),
+        "hash".to_string(),
+    );
+    UserQueries::create(&pool, &user).await.unwrap();
+    let repo = Repository::new(
+        "batch-log-repo".to_string(),
+        user.id,
+        "/git/batch-log-repo".to_string(),
+    );
+    RepoQueries::create(&pool, &repo).await.unwrap();
+    let pipeline = Pipeline {
+        id: PipelineId::new(),
+        repo_id: repo.id,
+        name: "batch-ci".to_string(),
+        trigger_type: "manual".to_string(),
+        config: serde_json::json!({}),
+        created_at: chrono::Utc::now(),
+        active: true,
+    };
+    PipelineQueries::create(&pool, &pipeline).await.unwrap();
+    let run = PipelineRun::new(
+        pipeline.id,
+        repo.id,
+        "owner".to_string(),
+        "batch-commit".to_string(),
+    );
+    PipelineRunQueries::create(&pool, &run).await.unwrap();
+    let job = Job::new(run.id, "batch-job".to_string());
+    JobQueries::create(&pool, &job).await.unwrap();
+    let runner = Runner::new("batch-runner".to_string(), RunnerType::Docker, 1);
+    RunnerQueries::create(&pool, &runner).await.unwrap();
+    assert!(
+        JobQueries::assign_with_lease(&pool, job.id, runner.id, "lease-a")
+            .await
+            .unwrap()
+    );
+    assert!(
+        JobQueries::start_with_lease(&pool, job.id, runner.id, "lease-a")
+            .await
+            .unwrap()
+    );
+
+    // A fenced batch append is a no-op: nothing lands.
+    assert_eq!(
+        JobQueries::append_log_chunks_with_lease(
+            &pool,
+            job.id,
+            runner.id,
+            "lease-b",
+            &["stale-1", "stale-2"],
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    assert!(JobQueries::list_logs(&pool, job.id)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // The full batch commits atomically, in sequence order.
+    let base = JobQueries::append_log_chunks_with_lease(
+        &pool,
+        job.id,
+        runner.id,
+        "lease-a",
+        &["chunk-1", "chunk-2", "chunk-3"],
+    )
+    .await
+    .unwrap()
+    .expect("batch append accepted");
+    assert_eq!(base, 0);
+    let logs = JobQueries::list_logs(&pool, job.id).await.unwrap();
+    assert_eq!(
+        logs.iter()
+            .map(|entry| entry.chunk.as_str())
+            .collect::<Vec<_>>(),
+        vec!["chunk-1", "chunk-2", "chunk-3"]
+    );
+    assert_eq!(
+        logs.iter().map(|entry| entry.sequence).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+
+    // An empty batch is a cheap no-op.
+    assert_eq!(
+        JobQueries::append_log_chunks_with_lease(&pool, job.id, runner.id, "lease-a", &[])
+            .await
+            .unwrap(),
+        None
+    );
+
+    // An oversized batch is rejected as a whole — nothing of it lands.
+    let huge = "x".repeat(64 * 1024 + 1);
+    assert!(JobQueries::append_log_chunks_with_lease(
+        &pool,
+        job.id,
+        runner.id,
+        "lease-a",
+        &["fine", huge.as_str()],
+    )
+    .await
+    .is_err());
+    let logs = JobQueries::list_logs(&pool, job.id).await.unwrap();
+    assert_eq!(logs.len(), 3, "rejected batch must not land");
+
+    // A batch whose cumulative size exceeds the durable cap is rejected
+    // atomically. Per-chunk limits stay under 64KB; the cumulative volume
+    // overruns MAX_JOB_LOG_BYTES (16MB) by ~1MB.
+    let chunks: Vec<String> = (0..260).map(|_| "y".repeat(64 * 1024)).collect();
+    let chunks_ref: Vec<&str> = chunks.iter().map(String::as_str).collect();
+    assert!(JobQueries::append_log_chunks_with_lease(
+        &pool,
+        job.id,
+        runner.id,
+        "lease-a",
+        &chunks_ref,
+    )
+    .await
+    .is_err());
+    let logs = JobQueries::list_logs(&pool, job.id).await.unwrap();
+    assert_eq!(logs.len(), 3);
+}
+
+#[tokio::test]
 async fn test_database_pipeline_run_status_updates() {
     let pool = Pool::memory().await.unwrap();
     pool.migrate().await.unwrap();

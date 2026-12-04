@@ -2532,20 +2532,30 @@ async fn report_log_chunks(
         if !result.stderr.is_empty() {
             output.push_str(&format!("[step {index} stderr]\n{}\n", result.stderr));
         }
-        for chunk in utf8_chunks(&output, 60 * 1024) {
-            let mut request = protocol.client.post(&endpoint).json(&serde_json::json!({
-                "contract_version": "harness.job.v1",
-                "runner_id": protocol.runner_id.to_string(),
-                "lease_token": protocol.lease_token,
-                "chunk": chunk,
-            }));
-            if let Some(token) = protocol.scheduler_token {
-                request = request.bearer_auth(token);
-            }
-            let response = request.send().await?;
-            if !response.status().is_success() {
-                anyhow::bail!("scheduler rejected log append: {}", response.status());
-            }
+        // One HTTP request per step: the runner batches every chunk of the
+        // step into a single `chunks` payload, so the scheduler performs one
+        // lease check + one transaction for the whole step instead of one
+        // per ~60KB chunk.
+        let chunks: Vec<String> = utf8_chunks(&output, 60 * 1024)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        if chunks.is_empty() {
+            continue;
+        }
+        let mut request = protocol.client.post(&endpoint).json(&serde_json::json!({
+            "contract_version": "harness.job.v1",
+            "runner_id": protocol.runner_id.to_string(),
+            "lease_token": protocol.lease_token,
+            "chunk": "",
+            "chunks": chunks,
+        }));
+        if let Some(token) = protocol.scheduler_token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await?;
+        if !response.status().is_success() {
+            anyhow::bail!("scheduler rejected log append: {}", response.status());
         }
     }
     Ok(())
@@ -3956,11 +3966,17 @@ mod tests {
             .expect("streaming accepted output succeeds");
 
         let recorded = requests.lock().unwrap();
-        assert_eq!(recorded.len(), 2, "one chunk per non-empty step output");
+        assert_eq!(
+            recorded.len(),
+            2,
+            "one batch request per non-empty step output"
+        );
         let first_parsed = json_body(&recorded[0]);
         let second_parsed = json_body(&recorded[1]);
-        let first = first_parsed["chunk"].as_str().unwrap();
-        let second = second_parsed["chunk"].as_str().unwrap();
+        let first = first_parsed["chunks"].as_array().expect("chunks array");
+        let second = second_parsed["chunks"].as_array().expect("chunks array");
+        let first: String = first.iter().filter_map(|c| c.as_str()).collect();
+        let second: String = second.iter().filter_map(|c| c.as_str()).collect();
         assert!(first.contains("[step 0 stdout]\nhello"));
         assert!(
             !first.contains("stderr"),

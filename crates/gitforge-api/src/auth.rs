@@ -1,5 +1,7 @@
 //! API authentication
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use chrono::Utc;
 use gitforge_common::{Error, UserId};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
@@ -107,6 +109,57 @@ impl ApiAuth {
     pub fn extract_token(auth_header: &str) -> Option<&str> {
         auth_header.strip_prefix("Bearer ")
     }
+
+    /// Cheap pre-check that can only ever short-circuit a rejection.
+    ///
+    /// Rejects a token for structural reasons (not 3 segments) or when the
+    /// base64url payload is decodable and its `exp` is already past — both
+    /// cases `validate_token` would reject too. A token that passes this
+    /// check still goes through the signature-verified `validate_token`;
+    /// nothing here ever grants access. The middleware uses it to keep
+    /// malformed/expired requests off the full decode path.
+    pub fn fast_path_precheck(&self, token: &str) -> Result<(), Error> {
+        let mut segments = token.split('.');
+        let header = segments.next().unwrap_or_default();
+        let payload_b64 = segments.next().unwrap_or_default();
+        let signature = segments.next().unwrap_or_default();
+        if header.is_empty()
+            || payload_b64.is_empty()
+            || signature.is_empty()
+            || segments.next().is_some()
+        {
+            return Err(Error::auth("invalid token: not a JWT".to_string()));
+        }
+        if URL_SAFE_NO_PAD.decode(header).is_err() {
+            return Err(Error::auth("invalid token: bad header".to_string()));
+        }
+        // Cheap exp scan. Anything not statically provable to be expired
+        // falls through to the full decode.
+        if let Some(exp) = extract_exp_from_payload_b64(payload_b64) {
+            if Utc::now().timestamp() > exp {
+                return Err(Error::auth("token expired".to_string()));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Extract the `exp` value from a base64url JWT payload without decoding
+/// the rest of the JSON. Deliberately naive: it only feeds the rejection
+/// fast-path, which never grants access, so a false negative (no exp found)
+/// is safe and a false positive is caught by `validate_token`.
+fn extract_exp_from_payload_b64(payload_b64: &str) -> Option<i64> {
+    let payload = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
+    let text = String::from_utf8_lossy(&payload);
+    let key = "\"exp\"";
+    let start = text.find(key)?;
+    let rest = &text[start + key.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    let end = after
+        .find(|c: char| !(c.is_ascii_digit() || c == '-'))
+        .unwrap_or(after.len());
+    after[..end].parse::<i64>().ok()
 }
 
 #[cfg(test)]
@@ -196,6 +249,64 @@ mod tests {
         let claims = auth.validate_token(&token).unwrap();
         // Token should be valid and not expired
         assert!(!claims.is_expired());
+    }
+
+    #[test]
+    fn test_fast_path_precheck_accepts_valid_token() {
+        let auth = ApiAuth::new("test-secret");
+        let token = auth
+            .generate_token(UserId::new(), "testuser", "admin")
+            .unwrap();
+        assert!(auth.fast_path_precheck(&token).is_ok());
+    }
+
+    #[test]
+    fn test_fast_path_precheck_rejects_malformed() {
+        let auth = ApiAuth::new("test-secret");
+        // Too few segments
+        assert!(auth.fast_path_precheck("only-one-segment").is_err());
+        // Too many segments
+        assert!(auth.fast_path_precheck("a.b.c.d").is_err());
+        // Empty signature
+        assert!(auth.fast_path_precheck("a.b.").is_err());
+        // Header does not base64url-decode
+        assert!(auth.fast_path_precheck("!!!.b.c").is_err());
+    }
+
+    #[test]
+    fn test_fast_path_precheck_rejects_expired_token() {
+        let auth = ApiAuth::new("test-secret");
+        let user_id = UserId::new();
+        // Forge a structurally valid, definitely-expired token. The full
+        // validator will reject it too; the fast-path must get there
+        // without a full decode.
+        let claims = Claims {
+            sub: user_id.to_string(),
+            user_id,
+            username: "expired-user".to_string(),
+            role: "developer".to_string(),
+            exp: Utc::now().timestamp() - 60,
+            iat: Utc::now().timestamp() - 3600,
+        };
+        let token = encode(
+            &Header::default(),
+            &claims,
+            &EncodingKey::from_secret("test-secret".as_bytes()),
+        )
+        .unwrap();
+        assert!(auth.fast_path_precheck(&token).is_err());
+    }
+
+    #[test]
+    fn test_fast_path_precheck_falls_through_when_exp_unreadable() {
+        // A payload that decodes but has no readable exp must pass the
+        // pre-check so the full decode decides — never reject on the
+        // hope of a bad scan.
+        let auth = ApiAuth::new("test-secret");
+        let payload =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"sub":"x","iat":123}"#);
+        let token = format!("{payload}.{payload}.{payload}");
+        assert!(auth.fast_path_precheck(&token).is_ok());
     }
 
     #[test]

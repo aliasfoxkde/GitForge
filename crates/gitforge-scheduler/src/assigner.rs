@@ -1,5 +1,7 @@
 //! Job scheduler
 
+use tracing::instrument;
+
 use crate::io_pressure::HostIoPressure;
 use crate::policy::{SchedulingPolicy, SimplePolicy};
 use crate::queue::{JobQueue, Priority, QueuedJob};
@@ -693,6 +695,7 @@ impl Scheduler {
     /// backoff first, mirroring the trigger-insert retry in the git server
     /// (F20). Callers must grade the run failed when this errors so a push
     /// fails loudly instead of dangling.
+    #[instrument(skip(self, definition), fields(job_id = %job_id, pipeline_run_id = %pipeline_run_id))]
     pub async fn enqueue_with_definition_and_image_and_timeout(
         &self,
         job_id: JobId,
@@ -861,6 +864,7 @@ impl Scheduler {
     /// Submit an operator job exactly once across control-plane retries. This
     /// deliberately requires the durable scheduler database; an in-memory
     /// fallback cannot provide the same guarantee after a restart.
+    #[instrument(skip(self, commands), fields(pipeline_run_id = %pipeline_run_id))]
     pub async fn submit_idempotent(
         &self,
         pipeline_run_id: PipelineRunId,
@@ -2670,6 +2674,29 @@ impl Scheduler {
         .map_err(|error| anyhow::anyhow!(error.to_string()))
     }
 
+    /// Append multiple log chunks to the durable log ledger under the active
+    /// lease, atomically. Returns the first inserted sequence.
+    pub async fn append_log_chunks_with_lease(
+        &self,
+        job_id: JobId,
+        runner_id: RunnerId,
+        lease_token: &str,
+        chunks: &[&str],
+    ) -> anyhow::Result<Option<i64>> {
+        let Some(pool) = &self.db_pool else {
+            anyhow::bail!("durable job logs require a scheduler database");
+        };
+        gitforge_db::queries::JobQueries::append_log_chunks_with_lease(
+            pool,
+            job_id,
+            runner_id,
+            lease_token,
+            chunks,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()))
+    }
+
     /// Check whether a runner may upload output for a live job lease.
     pub async fn job_lease_active(
         &self,
@@ -2736,7 +2763,7 @@ impl Scheduler {
                 pipeline_run_id,
                 runner_id,
                 success: outcome.success(),
-                outcome: outcome,
+                outcome,
             });
         }
         Ok(())

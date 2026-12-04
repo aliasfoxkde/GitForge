@@ -6,7 +6,6 @@ use crate::state::JobStateMachine;
 use gitforge_common::{JobId, JobStatus, PipelineRunId, PipelineStatus, RepoId, Result};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tokio::process::Command;
 use tokio::sync::RwLock;
 
 /// CI Engine state
@@ -493,6 +492,7 @@ impl CiEngine {
     /// The normal trigger path generates a fresh id; the restart-recovery
     /// path passes the durable run's id so completion reports and scheduler
     /// rows keep routing to the rebuilt engine.
+    #[tracing::instrument(skip_all, fields(run_id = %run_id))]
     pub async fn new_with_run_id(
         event: PipelineTriggerEvent,
         pipeline: PipelineDefinition,
@@ -619,6 +619,7 @@ impl CiEngine {
     }
 
     /// Start the pipeline run
+    #[tracing::instrument(skip(self))]
     pub async fn start(&self) -> Result<()> {
         let mut state = self.state.write().await;
         state.status = PipelineStatus::Running;
@@ -934,7 +935,7 @@ mod tests {
     use super::*;
     use crate::pipeline::{JobDefinition, StepDefinition, TriggerType};
     use gitforge_common::PipelineId;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
 
     fn job_with_image(name: &str, image: &str) -> JobDefinition {
         JobDefinition {
@@ -954,6 +955,7 @@ mod tests {
             volumes: Vec::new(),
             cache: None,
             lane: Default::default(),
+            retry: None,
             fault: None,
         }
     }
@@ -1060,6 +1062,7 @@ mod tests {
                     volumes: Vec::new(),
                     cache: None,
                     lane: Default::default(),
+                    retry: None,
                     fault: None,
                 },
                 JobDefinition {
@@ -1079,6 +1082,7 @@ mod tests {
                     volumes: Vec::new(),
                     cache: None,
                     lane: Default::default(),
+                    retry: None,
                     fault: None,
                 },
             ],
@@ -1105,6 +1109,7 @@ mod tests {
             volumes: Vec::new(),
             cache: None,
             lane: Default::default(),
+            retry: None,
             fault: None,
         };
         PipelineDefinition {
@@ -1234,6 +1239,7 @@ mod tests {
             volumes: Vec::new(),
             cache: None,
             lane: Default::default(),
+            retry: None,
             fault: None,
         });
 
@@ -1293,6 +1299,7 @@ mod tests {
             volumes: Vec::new(),
             cache: None,
             lane: Default::default(),
+            retry: None,
             fault: None,
         });
 
@@ -1689,6 +1696,7 @@ mod tests {
                     volumes: Vec::new(),
                     cache: None,
                     lane: Default::default(),
+                    retry: None,
                     fault: None,
                 },
                 JobDefinition {
@@ -1702,6 +1710,7 @@ mod tests {
                     volumes: Vec::new(),
                     cache: None,
                     lane: Default::default(),
+                    retry: None,
                     fault: None,
                 },
             ],

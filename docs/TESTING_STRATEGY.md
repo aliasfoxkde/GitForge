@@ -2,7 +2,7 @@
 
 This repository is a Rust Git/CI platform with service, scheduler, runner,
 sandbox, storage, CLI, and template surfaces. The current source of truth for
-coverage and outstanding test work is [the comprehensive execution plan](planning/COMPREHENSIVE_EXECUTION_PLAN_2026-08-28.md).
+coverage and outstanding test work is [the comprehensive execution plan](COMPREHENSIVE_EXECUTION_PLAN_2026-08-28.md).
 
 ## Required local gates
 
