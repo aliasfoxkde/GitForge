@@ -62,6 +62,16 @@ pub struct RunnerConfig {
     /// Defaults to `false`: a runner that cannot register exits instead of
     /// appearing healthy while it can never receive scheduler jobs.
     pub allow_standalone: bool,
+    /// Admission features this runner enforces locally. The scheduler
+    /// refuses a registration that does not advertise the host-storage-lease
+    /// capability, so the default carries it.
+    pub capabilities: Vec<String>,
+    /// Workload-surface labels advertised for `runs_on` matching
+    /// (DRS-505). Empty means the runner advertises no special workload
+    /// surface and matches only jobs that require nothing.
+    pub labels: Vec<String>,
+    /// Shared host/storage identity used for same-domain admission.
+    pub storage_domain: String,
 }
 
 /// Upper bound for the exponential registration backoff.
@@ -126,6 +136,9 @@ impl Default for RunnerConfig {
             register_attempts: 6,
             register_backoff_secs: 1,
             allow_standalone: false,
+            capabilities: vec![gitforge_common::HOST_STORAGE_LEASE_CAPABILITY.to_string()],
+            labels: Vec::new(),
+            storage_domain: "default".to_string(),
         }
     }
 }
@@ -139,6 +152,9 @@ impl RunnerConfig {
     /// - `GITFORGE_SCHEDULER_URL` (required)
     /// - `GITFORGE_RUNNER_NAME` (optional, default: `"runner"`)
     /// - `GITFORGE_RUNNER_CAPACITY` (optional, default: `2`)
+    /// - `GITFORGE_RUNNER_LABELS` (optional, comma-separated workload-surface
+    ///   labels advertised for `runs_on` matching; default: none)
+    /// - `GITFORGE_STORAGE_DOMAIN` (optional, default: `"default"`)
     /// - `GITFORGE_HEARTBEAT_INTERVAL` (optional, default: `30`)
     /// - `GITFORGE_JOB_HEARTBEAT_INTERVAL` (optional, default: `15`)
     /// - `GITFORGE_FETCH_INTERVAL` (optional, default: `5`)
@@ -167,6 +183,8 @@ impl RunnerConfig {
         let mut register_attempts: Option<u32> = None;
         let mut register_backoff_secs: Option<u64> = None;
         let mut allow_standalone: Option<bool> = None;
+        let mut labels: Option<Vec<String>> = None;
+        let mut storage_domain: Option<String> = None;
 
         for (key, value) in iter {
             let key = key.as_ref();
@@ -182,6 +200,24 @@ impl RunnerConfig {
                     let v = value.trim();
                     if !v.is_empty() {
                         name = Some(v.to_string());
+                    }
+                }
+                "GITFORGE_RUNNER_LABELS" => {
+                    let v = value.trim();
+                    if !v.is_empty() {
+                        labels = Some(
+                            v.split(',')
+                                .map(str::trim)
+                                .filter(|item| !item.is_empty())
+                                .map(str::to_string)
+                                .collect(),
+                        );
+                    }
+                }
+                "GITFORGE_STORAGE_DOMAIN" => {
+                    let v = value.trim();
+                    if !v.is_empty() {
+                        storage_domain = Some(v.to_string());
                     }
                 }
                 "GITFORGE_RUNNER_CAPACITY" => {
@@ -331,6 +367,9 @@ impl RunnerConfig {
             register_attempts: register_attempts.unwrap_or(6),
             register_backoff_secs: register_backoff_secs.unwrap_or(1),
             allow_standalone: allow_standalone.unwrap_or(false),
+            capabilities: vec![gitforge_common::HOST_STORAGE_LEASE_CAPABILITY.to_string()],
+            labels: labels.unwrap_or_default(),
+            storage_domain: storage_domain.unwrap_or_else(|| "default".to_string()),
         })
     }
 
@@ -343,6 +382,10 @@ impl RunnerConfig {
     /// **Optional** (safe defaults when absent):
     /// - `GITFORGE_RUNNER_NAME`        — runner display name (default: `"runner"`)
     /// - `GITFORGE_RUNNER_CAPACITY`   — concurrent job slots (default: `2`)
+    /// - `GITFORGE_RUNNER_LABELS`     — comma-separated workload-surface labels
+    ///   advertised for `runs_on` matching (default: none)
+    /// - `GITFORGE_STORAGE_DOMAIN`     — shared host/storage identity used for
+    ///   same-domain admission (default: `default`)
     /// - `GITFORGE_HEARTBEAT_INTERVAL` — heartbeat seconds (default: `30`)
     /// - `GITFORGE_FETCH_INTERVAL`    — job-poll seconds (default: `5`)
     ///
@@ -437,6 +480,44 @@ mod config_tests {
         )]))
         .unwrap();
         assert!(cfg.registration_token.is_none());
+    }
+
+    /// The scheduler refuses a registration that does not advertise the
+    /// host-storage-lease capability, so the agent always offers it.
+    #[test]
+    fn test_registration_advertises_storage_lease_capability() {
+        let cfg = RunnerConfig::parse_from_iter(env([(
+            "GITFORGE_SCHEDULER_URL",
+            Some("http://ci:42781"),
+        )]))
+        .unwrap();
+        assert!(cfg
+            .capabilities
+            .iter()
+            .any(|capability| capability == gitforge_common::HOST_STORAGE_LEASE_CAPABILITY));
+    }
+
+    /// Workload-surface labels (DRS-505) and the storage domain come from
+    /// the environment; an unset label list means the runner advertises no
+    /// special workload surface.
+    #[test]
+    fn test_parse_labels_and_storage_domain() {
+        let cfg = RunnerConfig::parse_from_iter(env([
+            ("GITFORGE_SCHEDULER_URL", Some("http://ci:42781")),
+            ("GITFORGE_RUNNER_LABELS", Some("gpu, arm64 ,")),
+            ("GITFORGE_STORAGE_DOMAIN", Some("fedora-nvme")),
+        ]))
+        .unwrap();
+        assert_eq!(cfg.labels, vec!["gpu".to_string(), "arm64".to_string()]);
+        assert_eq!(cfg.storage_domain, "fedora-nvme");
+
+        let cfg = RunnerConfig::parse_from_iter(env([(
+            "GITFORGE_SCHEDULER_URL",
+            Some("http://ci:42781"),
+        )]))
+        .unwrap();
+        assert!(cfg.labels.is_empty());
+        assert_eq!(cfg.storage_domain, "default");
     }
 
     // ── Optional fields absent → defaults ───────────────────────────────────
@@ -926,6 +1007,9 @@ impl RunnerAgent {
             "name": runner.name,
             "type": runner.runner_type,
             "capacity": runner.capacity,
+            "capabilities": self.config.capabilities,
+            "labels": self.config.labels,
+            "storage_domain": self.config.storage_domain,
         });
 
         let attempts = self.config.register_attempts.max(1);
