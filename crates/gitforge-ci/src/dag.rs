@@ -289,7 +289,6 @@ mod tests {
             skip_if: None,
             volumes: Vec::new(),
             cache: None,
-            retry: None,
             lane: Default::default(),
             retry: None,
             fault: None,
