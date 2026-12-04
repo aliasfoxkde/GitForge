@@ -2171,6 +2171,94 @@ fn object_cache_path(repo_id: gitforge_common::RepoId) -> std::path::PathBuf {
     workspace_root().join("_objects").join(repo_id.to_string())
 }
 
+/// The clone argument sets [`mirror_clone`] tries, in order.
+///
+/// A local clone hardlinks the object store when the filesystem allows it,
+/// which is much cheaper than copying it. A filesystem that cannot back the
+/// hardlink fails the clone outright, so the last attempt always copies.
+fn mirror_clone_attempts(hardlinks: bool) -> Vec<Vec<&'static str>> {
+    if hardlinks {
+        vec![
+            vec!["clone", "--mirror"],
+            vec!["clone", "--mirror", "--no-hardlinks"],
+        ]
+    } else {
+        vec![vec!["clone", "--mirror", "--no-hardlinks"]]
+    }
+}
+
+/// Report whether `dir` can back a hardlink that git accepts.
+///
+/// git hardlinks a local clone's object store and then verifies that the
+/// link and the source are the same file. Some FUSE and network mounts (the
+/// runner's sshfs workspace among them) let `link()` succeed while
+/// reporting a different inode for the link, which git rejects with
+/// "hardlink different from source". Probe the same way so the caller
+/// copies instead of failing.
+fn hardlinks_supported(dir: &std::path::Path) -> bool {
+    let source = dir.join(".gitforge-hardlink-probe-source");
+    let link = dir.join(".gitforge-hardlink-probe-link");
+    let _ = std::fs::remove_file(&source);
+    let _ = std::fs::remove_file(&link);
+    if std::fs::write(&source, b"probe").is_err() {
+        return false;
+    }
+    let linked = std::fs::hard_link(&source, &link).is_ok();
+    let same_file = match (std::fs::metadata(&source), std::fs::metadata(&link)) {
+        (Ok(source), Ok(link)) => same_inode(&source, &link),
+        _ => false,
+    };
+    let _ = std::fs::remove_file(&source);
+    let _ = std::fs::remove_file(&link);
+    linked && same_file
+}
+
+#[cfg(unix)]
+fn same_inode(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    left.ino() == right.ino()
+}
+
+#[cfg(not(unix))]
+fn same_inode(_left: &std::fs::Metadata, _right: &std::fs::Metadata) -> bool {
+    true
+}
+
+/// Mirror-clone `source` into `target`, copying when the filesystem cannot
+/// back a hardlink.
+///
+/// The copy path is slower but correct, so a workspace on a filesystem that
+/// cannot hardlink still gets a seeded object cache instead of a failed
+/// clone.
+async fn mirror_clone(
+    source: &std::path::Path,
+    target: &std::path::Path,
+    step: &str,
+) -> anyhow::Result<()> {
+    let parent = target.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let attempts = mirror_clone_attempts(hardlinks_supported(parent));
+    let mut last_error = String::new();
+    for (index, args) in attempts.iter().enumerate() {
+        let _ = tokio::fs::remove_dir_all(target).await;
+        let mut clone = tokio::process::Command::new("git");
+        clone.args(args).arg(source.as_os_str()).arg(target);
+        let output = run_git_output(clone, step, workspace_prep_timeout()).await?;
+        if output.status.success() {
+            return Ok(());
+        }
+        last_error = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if index + 1 < attempts.len() {
+            tracing::warn!(
+                step,
+                error = %last_error,
+                "mirror clone failed; retrying without hardlinks"
+            );
+        }
+    }
+    let _ = tokio::fs::remove_dir_all(target).await;
+    anyhow::bail!("{step} failed: {last_error}")
+}
+
 /// Bring the per-repo object cache up to date with the bare repository.
 ///
 /// First use creates the cache as a bare clone (one full transfer, once);
@@ -2215,18 +2303,7 @@ async fn refresh_object_cache(
         }
         let staged = cache.with_extension("cloning");
         let _ = tokio::fs::remove_dir_all(&staged).await;
-        let mut seed = tokio::process::Command::new("git");
-        seed.args(["clone", "--mirror"])
-            .arg(source.as_os_str())
-            .arg(&staged);
-        let seed = run_git_output(seed, "cache seed clone", workspace_prep_timeout()).await?;
-        if !seed.status.success() {
-            let _ = tokio::fs::remove_dir_all(&staged).await;
-            anyhow::bail!(
-                "object cache seed clone failed: {}",
-                String::from_utf8_lossy(&seed.stderr).trim()
-            );
-        }
+        mirror_clone(source, &staged, "object cache seed clone").await?;
         tokio::fs::rename(&staged, cache)
             .await
             .map_err(|error| anyhow::anyhow!("object cache rename failed: {error}"))?;
@@ -2253,22 +2330,9 @@ async fn seed_object_cache(
     if let Some(parent) = target.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let mut seed = tokio::process::Command::new("git");
-    seed.args(["clone", "--mirror"])
-        .arg(workspace.as_os_str())
-        .arg(cache);
-    let seed = run_git_output(
-        seed,
-        "cache mirror from workspace",
-        workspace_prep_timeout(),
-    )
-    .await?;
-    if !seed.status.success() {
+    if let Err(error) = mirror_clone(workspace, cache, "object cache mirror clone").await {
         let _ = tokio::fs::remove_dir_all(cache).await;
-        anyhow::bail!(
-            "object cache mirror clone failed: {}",
-            String::from_utf8_lossy(&seed.stderr).trim()
-        );
+        return Err(error);
     }
     tracing::info!(run = %run_id, cache = %cache.display(), "seeded object cache from workspace");
     Ok(())
@@ -7242,6 +7306,91 @@ jobs:
             .expect("skipped job row");
         assert_eq!(row.status, "skipped");
         assert!(row.finished_at.is_some());
+    }
+
+    /// The clone attempts prefer a hardlinked clone and always end with a
+    /// copying clone, so a filesystem that cannot hardlink still seeds.
+    #[test]
+    fn mirror_clone_attempts_prefer_hardlinks_and_always_copy_last() {
+        assert_eq!(
+            mirror_clone_attempts(true),
+            vec![
+                vec!["clone", "--mirror"],
+                vec!["clone", "--mirror", "--no-hardlinks"]
+            ]
+        );
+        assert_eq!(
+            mirror_clone_attempts(false),
+            vec![vec!["clone", "--mirror", "--no-hardlinks"]]
+        );
+    }
+
+    /// A directory that cannot be written to cannot back a hardlink.
+    #[test]
+    fn hardlinks_supported_is_false_for_an_unusable_directory() {
+        assert!(!hardlinks_supported(std::path::Path::new(
+            "/nonexistent-gitforge-hardlink-probe"
+        )));
+    }
+
+    /// A mirror clone seeds a bare repository and leaves a usable mirror
+    /// behind on a workspace whose filesystem may not support hardlinks.
+    #[tokio::test]
+    async fn mirror_clone_seeds_a_mirror_from_a_bare_repository() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/gitforge-ci-mirror-clone-tests")
+            .join(gitforge_common::PipelineRunId::new().to_string());
+        let source = root.join("bare.git");
+        tokio::fs::create_dir_all(&source).await.unwrap();
+
+        let git = |args: &[&str], cwd: &std::path::Path| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .expect("git")
+        };
+
+        let out = git(&["init", "--bare", "--initial-branch=main"], &source);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let work = root.join("work");
+        tokio::fs::create_dir_all(&work).await.unwrap();
+        let out = git(&["init", "-b", "main"], &work);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        tokio::fs::write(work.join("a.txt"), "one").await.unwrap();
+        assert!(git(&["add", "."], &work).status.success());
+        assert!(git(&["commit", "-m", "one"], &work).status.success());
+        assert!(git(
+            &["remote", "add", "origin", source.to_string_lossy().as_ref()],
+            &work
+        )
+        .status
+        .success());
+        assert!(git(&["push", "origin", "main"], &work).status.success());
+
+        let target = root.join("mirror.git");
+        mirror_clone(&source, &target, "test mirror clone")
+            .await
+            .unwrap();
+        let out = git(&["rev-parse", "refs/heads/main"], &target);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     /// The object-cache lifecycle: a missing cache is seeded by a mirror
