@@ -492,6 +492,7 @@ impl CiEngine {
     /// The normal trigger path generates a fresh id; the restart-recovery
     /// path passes the durable run's id so completion reports and scheduler
     /// rows keep routing to the rebuilt engine.
+    #[tracing::instrument(skip_all, fields(run_id = %run_id))]
     pub async fn new_with_run_id(
         event: PipelineTriggerEvent,
         pipeline: PipelineDefinition,
@@ -618,6 +619,7 @@ impl CiEngine {
     }
 
     /// Start the pipeline run
+    #[tracing::instrument(skip(self))]
     pub async fn start(&self) -> Result<()> {
         let mut state = self.state.write().await;
         state.status = PipelineStatus::Running;

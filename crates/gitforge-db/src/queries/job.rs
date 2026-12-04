@@ -57,6 +57,132 @@ impl JobQueries {
         Ok(row.get::<i64, _>(0))
     }
 
+    /// Append multiple log chunks atomically in one transaction.
+    ///
+    /// Each chunk is validated against the same per-chunk and total-volume
+    /// limits as [`Self::append_log_with_lease`]; the whole batch commits or
+    /// rolls back — a partial append is never durable. Empty chunks are
+    /// treated as no-ops (mirroring the single-chunk path); a batch with no
+    /// non-empty chunks returns `Ok(None)`.
+    ///
+    /// `Ok(Some(first_sequence))` returns the sequence of the first inserted
+    /// chunk; `Ok(None)` means the job is missing, terminal, or fenced.
+    pub async fn append_log_chunks_with_lease(
+        pool: &Pool,
+        id: JobId,
+        runner_id: RunnerId,
+        lease_token: &str,
+        chunks: &[&str],
+    ) -> Result<Option<i64>> {
+        const MAX_APPEND_ATTEMPTS: usize = 5;
+        for attempt in 0..MAX_APPEND_ATTEMPTS {
+            match Self::append_log_chunks_with_lease_once(pool, id, runner_id, lease_token, chunks)
+                .await
+            {
+                Ok(result) => return Ok(result),
+                Err(error)
+                    if attempt + 1 < MAX_APPEND_ATTEMPTS
+                        && is_retryable_log_append_error(&error) =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(5 * (attempt as u64 + 1)))
+                        .await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("log batch append retry loop must return")
+    }
+    async fn append_log_chunks_with_lease_once(
+        pool: &Pool,
+        id: JobId,
+        runner_id: RunnerId,
+        lease_token: &str,
+        chunks: &[&str],
+    ) -> Result<Option<i64>> {
+        // Empty chunks are no-ops; drop them up front so a batch with no
+        // real content is a cheap no-op, not a transaction.
+        let chunks: Vec<&str> = chunks.iter().copied().filter(|c| !c.is_empty()).collect();
+        if chunks.is_empty() {
+            return Ok(None);
+        }
+        for chunk in &chunks {
+            if chunk.len() > MAX_JOB_LOG_CHUNK_BYTES {
+                return Err(Error::invalid_input(format!(
+                    "job log chunk exceeds {MAX_JOB_LOG_CHUNK_BYTES} bytes"
+                )));
+            }
+        }
+        let batch_bytes: usize = chunks.iter().map(|c| c.len()).sum();
+        if batch_bytes > MAX_JOB_LOG_BYTES as usize {
+            return Err(Error::invalid_input(format!(
+                "job log batch exceeds {MAX_JOB_LOG_BYTES} bytes"
+            )));
+        }
+        let mut conn = acquire_timed(pool.pool()).await.map_err(|e| {
+            Error::database(format!("failed to acquire log append connection: {e}"))
+        })?;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| Error::database(format!("failed to begin log append: {e}")))?;
+        let Some(job) = sqlx::query("SELECT runner_id, lease_token, status FROM jobs WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| Error::database(format!("failed to authorize log append: {e}")))?
+        else {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            return Ok(None);
+        };
+        let assigned_runner: Option<String> = job.get("runner_id");
+        let current_token: Option<String> = job.get("lease_token");
+        let status: String = job.get("status");
+        if assigned_runner.as_deref() != Some(&runner_id.to_string())
+            || current_token.as_deref() != Some(lease_token)
+            || !matches!(status.as_str(), "assigned" | "running")
+        {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            return Ok(None);
+        }
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(length(chunk)), 0) FROM job_log_chunks WHERE job_id = ?",
+        )
+        .bind(id.to_string())
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| Error::database(format!("failed to measure job logs: {e}")))?;
+        if total + batch_bytes as i64 > MAX_JOB_LOG_BYTES {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            return Err(Error::invalid_input(format!(
+                "job logs exceed {MAX_JOB_LOG_BYTES} bytes"
+            )));
+        }
+        let base_sequence: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(sequence), -1) + 1 FROM job_log_chunks WHERE job_id = ?",
+        )
+        .bind(id.to_string())
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| Error::database(format!("failed to allocate log sequence: {e}")))?;
+        for (offset, chunk) in chunks.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO job_log_chunks (job_id, sequence, chunk, created_at) VALUES (?, ?, ?, ?)",
+            )
+            .bind(id.to_string())
+            .bind(base_sequence + offset as i64)
+            .bind(*chunk)
+            .bind(Utc::now().to_rfc3339())
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| Error::database(format!("failed to append job log: {e}")))?;
+        }
+        sqlx::query("COMMIT")
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| Error::database(format!("failed to commit log append: {e}")))?;
+        Ok(Some(base_sequence))
+    }
+
     /// Append a log chunk only when the runner still owns the active lease.
     /// `None` means the job is missing, terminal, or fenced by another lease.
     pub async fn append_log_with_lease(

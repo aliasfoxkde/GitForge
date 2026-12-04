@@ -1,5 +1,52 @@
 # Progress: GitForge Improvements from Refined-Github Analysis
 
+## 2026-12-03 (Arjay optimization batch)
+
+### Completed: Arjay optimization batch — JWT fast-path, tracing spans, batched job-log appends
+
+**Files changed:**
+
+```
+Cargo.toml                                   | +base64 workspace dep (0.22, aligns with jsonwebtoken 11.1)
+crates/gitforge-api/Cargo.toml               | +base64 dep
+crates/gitforge-api/src/auth.rs              | +fast_path_precheck (base64url header/payload scan + exp check)
+crates/gitforge-api/src/middleware.rs        | fast-path rejection before the full signature-verified decode
+crates/gitforge-ci/src/engine.rs             | #[instrument] on new_with_run_id + start
+crates/gitforge-scheduler/src/assigner.rs    | #[instrument] on enqueue_with_definition_and_image_and_timeout + submit_idempotent
+crates/gitforge-scheduler/src/server.rs      | optional chunks[] on LogAppendRequest; batch dispatch
+crates/gitforge-scheduler/src/assigner.rs    | +append_log_chunks_with_lease (durable, atomic)
+crates/gitforge-runner/src/agent.rs          | report_log_chunks sends one batch request per step
+crates/gitforge-db/src/queries/job.rs        | +append_log_chunks_with_lease / _once (atomic batch)
+crates/gitforge-db/tests/integration.rs      | +test_database_batch_log_append_is_atomic_and_fenced
+crates/gitforge-runner/src/agent.rs tests    | batch-aware assertions
+```
+
+**JWT fast-path:** the middleware's rejected-token path (malformed or expired) now fails in a cheap
+pre-check — three-dot shape, decodable header, `exp` extracted from the payload without a full
+decode — before the signature-verified decode runs. The pre-check only rejects; anything it lets
+through goes through the full decode, so it never grants access. Malformed/expired tokens short-
+circuit (expected win is the 2-5x middleware-throughput improvement the optimization plan called
+for; not yet benchmarked on this host).
+
+**Tracing:** `#[instrument]` spans on `CiEngine::new_with_run_id` (run_id field), `CiEngine::start`,
+`Scheduler::enqueue_with_definition_and_image_and_timeout` (job_id + run_id fields), and
+`Scheduler::submit_idempotent` (run_id field).
+
+**Batch log append:** the runner's end-of-step upload now posts every chunk of the step as one
+`chunks[]` payload in a single HTTP request; the scheduler runs one lease check + one transaction +
+one COMMIT for the whole batch instead of one per ~60KB chunk. Empty chunks are dropped (no-op);
+a rejected batch leaves zero rows. The single-chunk `chunk` field and route are unchanged for
+back-compat clients. Live (streaming) sinks are unchanged.
+
+**Verification:** `cargo check -p gitforge-db -p gitforge-scheduler -p gitforge-runner -p gitforge-ci` clean;
+`cargo test -p gitforge-api --lib fast_path` (4/4); `cargo test -p gitforge-runner report_log` (2/2);
+`cargo test -p gitforge-db --test integration batch_log` (1/1) + `durable_job_lease` (1/1);
+`cargo test -p gitforge-scheduler` (180/180); `cargo test -p gitforge-ci` (106+4+12 = 122/122);
+`cargo fmt --all -- --check` clean.
+
+Not in this batch: read/write pool split, batched runner assignment, JWT cache — larger changes,
+tracked in the gap analysis.
+
 ## 2026-11-25
 
 ### Completed: 22 improvements from refined-github analysis

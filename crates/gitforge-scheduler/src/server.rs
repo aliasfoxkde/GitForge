@@ -127,6 +127,11 @@ struct LogAppendRequest {
     runner_id: String,
     lease_token: String,
     chunk: String,
+    /// Batched chunks: when present and non-empty, all chunks are appended in
+    /// one transaction (one lease check, one COMMIT). `chunk` stays the
+    /// back-compat single-chunk form; it is ignored when `chunks` is sent.
+    #[serde(default)]
+    chunks: Vec<String>,
 }
 
 /// Authenticated operator submission. The idempotency key is mandatory so a
@@ -1062,11 +1067,22 @@ async fn append_job_log(
             )
         }
     };
-    match state
-        .scheduler
-        .append_log_with_lease(job_id, runner_id, &request.lease_token, &request.chunk)
-        .await
-    {
+    // Batch append when the runner sends a chunk list: one lease check, one
+    // transaction, one COMMIT for the whole batch. The single-chunk path is
+    // preserved for back-compat clients.
+    let result = if !request.chunks.is_empty() {
+        let refs: Vec<&str> = request.chunks.iter().map(String::as_str).collect();
+        state
+            .scheduler
+            .append_log_chunks_with_lease(job_id, runner_id, &request.lease_token, &refs)
+            .await
+    } else {
+        state
+            .scheduler
+            .append_log_with_lease(job_id, runner_id, &request.lease_token, &request.chunk)
+            .await
+    };
+    match result {
         Ok(Some(sequence)) => (
             StatusCode::OK,
             Json(serde_json::json!({
