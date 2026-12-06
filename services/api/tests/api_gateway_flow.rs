@@ -327,7 +327,7 @@ async fn test_pipeline_run_status_rejects_invalid_credentials() {
 
 #[tokio::test]
 async fn test_lockout_after_repeated_bad_logins() {
-    let mut service = spawn_api().await;
+    let service = spawn_api().await;
     let base = format!("http://127.0.0.1:{}", service.port);
     let client = reqwest::Client::new();
 
