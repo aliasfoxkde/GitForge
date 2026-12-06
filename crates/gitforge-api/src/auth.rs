@@ -7,7 +7,7 @@ use gitforge_common::{Error, UserId};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 /// JWT bearer lifetime (7 days). The separate 30-day refresh credential
 /// remains revocable and rotates on use; the longer access window reduces
@@ -100,7 +100,7 @@ impl LoginLockout {
     /// Remaining lockout in seconds for `username`, or None when not locked.
     /// An expired lockout is reset in place so the counter restarts clean.
     fn remaining(&self, username: &str) -> Option<u64> {
-        let mut entries = self.entries.lock().expect("login lockout mutex poisoned");
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Self::now_ms();
         let entry = entries.entry(username.to_string()).or_default();
         if let Some(locked_until) = entry.locked_until_ms {
@@ -115,7 +115,7 @@ impl LoginLockout {
 
     /// Record a failed verification for an existing account.
     fn record_failure(&self, username: &str) {
-        let mut entries = self.entries.lock().expect("login lockout mutex poisoned");
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = entries.entry(username.to_string()).or_default();
         entry.failures = entry.failures.saturating_add(1);
         if entry.failures >= MAX_LOGIN_FAILURES && entry.locked_until_ms.is_none() {
@@ -125,7 +125,7 @@ impl LoginLockout {
 
     /// Clear failure state after a successful login.
     fn record_success(&self, username: &str) {
-        let mut entries = self.entries.lock().expect("login lockout mutex poisoned");
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         entries.remove(username);
     }
 }

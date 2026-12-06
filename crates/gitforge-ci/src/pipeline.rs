@@ -317,8 +317,7 @@ fn reject_unknown_keys(value: &serde_yaml::Value, allow_fault: bool) -> Result<(
         for (idx, job) in jobs.iter().enumerate() {
             let Some(job) = job.as_mapping() else {
                 return Err(format!(
-                    "job #{idx} is not a mapping (got {:?}); each job must be a mapping with name/image/steps",
-                    job
+                    "job #{idx} is not a mapping (got {job:?}); each job must be a mapping with name/image/steps"
                 ));
             };
             let name = job
