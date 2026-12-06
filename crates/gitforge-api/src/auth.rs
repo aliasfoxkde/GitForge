@@ -6,6 +6,8 @@ use chrono::Utc;
 use gitforge_common::{Error, UserId};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Mutex;
 
 /// JWT bearer lifetime (7 days). The separate 30-day refresh credential
 /// remains revocable and rotates on use; the longer access window reduces
@@ -54,6 +56,80 @@ impl Claims {
     }
 }
 
+/// Failed-attempt budget before an account is locked out.
+pub const MAX_LOGIN_FAILURES: u32 = 5;
+/// How long an account stays locked after the budget is exhausted.
+pub const LOGIN_LOCKOUT_SECS: u64 = 300;
+
+#[derive(Debug, Default)]
+struct LockoutEntry {
+    failures: u32,
+    locked_until_ms: Option<i64>,
+}
+
+/// In-memory per-account login lockout, shared across request handlers via
+/// `ApiAuth` (the map is a `Mutex<HashMap<..>>` behind `Arc`, so `Clone` on
+/// `ApiAuth` clones the handle, not the map).
+///
+/// Failure counting is limited to accounts that exist: a password check
+/// against an unknown username must not turn into a lockout for that name
+/// (the F9 rate limiter still bounds the spray at the transport level).
+/// Entries are cleared on success and reset when the lockout expires; the
+/// map holds only live targeted accounts.
+pub struct LoginLockout {
+    entries: Mutex<HashMap<String, LockoutEntry>>,
+}
+
+impl Default for LoginLockout {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LoginLockout {
+    fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn now_ms() -> i64 {
+        Utc::now().timestamp_millis()
+    }
+
+    /// Remaining lockout in seconds for `username`, or None when not locked.
+    /// An expired lockout is reset in place so the counter restarts clean.
+    fn remaining(&self, username: &str) -> Option<u64> {
+        let mut entries = self.entries.lock().expect("login lockout mutex poisoned");
+        let now = Self::now_ms();
+        let entry = entries.entry(username.to_string()).or_default();
+        if let Some(locked_until) = entry.locked_until_ms {
+            if locked_until > now {
+                return Some(((locked_until - now) as u64).div_ceil(1000));
+            }
+            entry.failures = 0;
+            entry.locked_until_ms = None;
+        }
+        None
+    }
+
+    /// Record a failed verification for an existing account.
+    fn record_failure(&self, username: &str) {
+        let mut entries = self.entries.lock().expect("login lockout mutex poisoned");
+        let entry = entries.entry(username.to_string()).or_default();
+        entry.failures = entry.failures.saturating_add(1);
+        if entry.failures >= MAX_LOGIN_FAILURES && entry.locked_until_ms.is_none() {
+            entry.locked_until_ms = Some(Self::now_ms() + LOGIN_LOCKOUT_SECS as i64 * 1000);
+        }
+    }
+
+    /// Clear failure state after a successful login.
+    fn record_success(&self, username: &str) {
+        let mut entries = self.entries.lock().expect("login lockout mutex poisoned");
+        entries.remove(username);
+    }
+}
+
 /// API authentication handler
 #[derive(Clone)]
 pub struct ApiAuth {
@@ -61,6 +137,7 @@ pub struct ApiAuth {
     jwt_secret: String,
     encoding_key: EncodingKey,
     decoding_key: DecodingKey,
+    lockout: std::sync::Arc<LoginLockout>,
 }
 
 impl ApiAuth {
@@ -73,7 +150,23 @@ impl ApiAuth {
             jwt_secret: jwt_secret.to_string(),
             encoding_key,
             decoding_key,
+            lockout: std::sync::Arc::new(LoginLockout::new()),
         }
+    }
+
+    /// Remaining seconds an account is locked (None = not locked).
+    pub fn lockout_remaining(&self, username: &str) -> Option<u64> {
+        self.lockout.remaining(username)
+    }
+
+    /// Record a failed verification for an existing account.
+    pub fn record_login_failure(&self, username: &str) {
+        self.lockout.record_failure(username);
+    }
+
+    /// Clear failure state after a successful login.
+    pub fn record_login_success(&self, username: &str) {
+        self.lockout.record_success(username);
     }
 
     /// Generate a JWT token for a user
@@ -307,6 +400,36 @@ mod tests {
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"sub":"x","iat":123}"#);
         let token = format!("{payload}.{payload}.{payload}");
         assert!(auth.fast_path_precheck(&token).is_ok());
+    }
+
+    #[test]
+    fn test_lockout_locks_after_budget_and_clears_on_success() {
+        let auth = ApiAuth::new("test-secret");
+        assert_eq!(auth.lockout_remaining("user1"), None);
+        for _ in 0..MAX_LOGIN_FAILURES - 1 {
+            auth.record_login_failure("user1");
+        }
+        // Budget not exhausted yet — still not locked.
+        assert_eq!(auth.lockout_remaining("user1"), None);
+        auth.record_login_failure("user1");
+        let remaining = auth
+            .lockout_remaining("user1")
+            .expect("account must be locked");
+        assert!(remaining > 0 && remaining <= LOGIN_LOCKOUT_SECS);
+        // Success clears the budget and the lock.
+        auth.record_login_success("user1");
+        assert_eq!(auth.lockout_remaining("user1"), None);
+    }
+
+    #[test]
+    fn test_lockout_is_per_account() {
+        let auth = ApiAuth::new("test-secret");
+        for _ in 0..MAX_LOGIN_FAILURES {
+            auth.record_login_failure("attacker-target");
+        }
+        assert!(auth.lockout_remaining("attacker-target").is_some());
+        // A different account is untouched.
+        assert_eq!(auth.lockout_remaining("other-user"), None);
     }
 
     #[test]

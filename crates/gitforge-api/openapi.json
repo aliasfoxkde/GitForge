@@ -852,9 +852,6 @@
           },
           "timestamp": {
             "type": "string"
-          },
-          "database": {
-            "type": "string"
           }
         }
       },

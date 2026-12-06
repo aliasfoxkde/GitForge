@@ -166,7 +166,7 @@ pub struct Job {
     /// before the column existed.
     pub lane: gitforge_common::Lane,
     /// Why the assigner last deferred this job (lane_limit,
-    /// scratch_headroom, ...). `None` once assigned; surfaced in queue
+    /// fast_reserved_capacity, ...). `None` once assigned; surfaced in queue
     /// status so a queued job explains its wait.
     pub deferred_reason: Option<String>,
 }
