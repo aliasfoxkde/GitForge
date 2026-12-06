@@ -929,6 +929,12 @@ pub struct JobAssignment {
     /// from a pre-fault scheduler still decode.
     #[serde(default)]
     pub fault: Option<gitforge_common::Fault>,
+    /// The lease the scheduler minted for this job. The scheduler requires
+    /// it back on the claim request, so it has to survive the assignment
+    /// decode. Defaults to `None` so assignments from a pre-lease scheduler
+    /// still decode; the claim then falls back to the legacy body.
+    #[serde(default)]
+    pub lease_token: Option<String>,
 }
 
 fn default_job_timeout_secs() -> u64 {
@@ -1253,6 +1259,7 @@ impl RunnerAgent {
                                         &job.job_id,
                                         fetch_runner_id,
                                         fetch_token.as_deref(),
+                                        job.lease_token.as_deref(),
                                     )
                                     .await
                                     else {
@@ -1498,11 +1505,17 @@ impl RunnerAgent {
         job_id: &str,
         runner_id: RunnerId,
         scheduler_token: Option<&str>,
+        lease_token: Option<&str>,
     ) -> Option<String> {
         let url = format!("{scheduler_url}/jobs/{job_id}/claim");
-        let mut request = client
-            .post(url)
-            .json(&serde_json::json!({"runner_id": runner_id.to_string()}));
+        // The scheduler compares the claimed lease against the one it
+        // minted for the job. A scheduler that predates the lease contract
+        // issues no lease, and the claim falls back to the legacy body.
+        let mut body = serde_json::json!({"runner_id": runner_id.to_string()});
+        if let Some(lease) = lease_token {
+            body["lease_token"] = serde_json::Value::String(lease.to_owned());
+        }
+        let mut request = client.post(url).json(&body);
         if let Some(token) = scheduler_token {
             request = request.bearer_auth(token);
         }
@@ -3185,6 +3198,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
 
         let json = serde_json::to_string(&assignment).unwrap();
@@ -3212,6 +3226,7 @@ mod tests {
                 size: None,
             }],
             fault: None,
+            lease_token: None,
         };
 
         let json = serde_json::to_string(&assignment).unwrap();
@@ -3264,6 +3279,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
         assert!(assignment.working_dir.is_none());
     }
@@ -3288,6 +3304,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
         let debug_str = format!("{assignment:?}");
         assert!(debug_str.contains("job-123"));
@@ -3322,6 +3339,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
 
         // Test JSON serialization
@@ -3350,6 +3368,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
         assert!(assignment.commands.is_empty());
         assert!(assignment.working_dir.is_none());
@@ -3374,6 +3393,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
         assert_eq!(assignment.commands.len(), 4);
     }
@@ -3478,6 +3498,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
         let assignment2 = JobAssignment {
             job_id: "job-1".to_string(),
@@ -3490,6 +3511,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
         // JobAssignment should implement PartialEq if we add it
         // For now just verify individual field equality
@@ -3510,6 +3532,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
 
         let json = serde_json::to_string(&assignment).unwrap();
@@ -3596,6 +3619,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
         assert_eq!(assignment.commands.len(), 100);
     }
@@ -3613,6 +3637,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
         let cloned = assignment.clone();
         assert_eq!(cloned.job_id, assignment.job_id);
@@ -3632,6 +3657,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
         assert_eq!(assignment.name, "测试任务");
     }
@@ -3653,6 +3679,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
         assert_eq!(assignment.commands.len(), 3);
     }
@@ -3741,6 +3768,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
         assert!(assignment.working_dir.is_some());
     }
@@ -3935,7 +3963,7 @@ mod tests {
         let client = Client::new();
         let runner_id = RunnerId::new();
 
-        let lease = RunnerAgent::claim_job(&client, &url, "job-1", runner_id, None)
+        let lease = RunnerAgent::claim_job(&client, &url, "job-1", runner_id, None, None)
             .await
             .expect("a successful claim yields its lease token");
         assert_eq!(lease, "lease-abc");
@@ -3948,6 +3976,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_claim_job_sends_the_assignment_lease() {
+        // The scheduler rejects a claim that does not carry the lease it
+        // minted, so the lease from the assignment has to reach the body.
+        let (url, requests) =
+            spawn_recorder(|_req| (200, serde_json::json!({"lease_token": "lease-abc"}))).await;
+        let client = Client::new();
+        let runner_id = RunnerId::new();
+
+        let lease = RunnerAgent::claim_job(
+            &client,
+            &url,
+            "job-1",
+            runner_id,
+            None,
+            Some("lease-from-assignment"),
+        )
+        .await
+        .expect("a successful claim yields its lease token");
+        assert_eq!(lease, "lease-abc");
+
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        let body: serde_json::Value =
+            serde_json::from_str(&recorded[0].body).expect("the claim body is JSON");
+        assert_eq!(body["lease_token"], "lease-from-assignment");
+    }
+
+    #[test]
+    fn test_job_assignment_keeps_the_lease_token() {
+        // The pending listing carries the lease; the assignment decode has
+        // to keep it or the claim cannot succeed.
+        let assignment: JobAssignment = serde_json::from_value(serde_json::json!({
+            "job_id": "job-1",
+            "name": "lint",
+            "pipeline_run_id": "run-1",
+            "commands": ["echo hi"],
+            "lease_token": "lease-from-assignment",
+        }))
+        .expect("an assignment with a lease decodes");
+        assert_eq!(
+            assignment.lease_token.as_deref(),
+            Some("lease-from-assignment")
+        );
+    }
+
+    #[test]
+    fn test_job_assignment_without_a_lease_still_decodes() {
+        let assignment: JobAssignment = serde_json::from_value(serde_json::json!({
+            "job_id": "job-1",
+            "name": "lint",
+            "pipeline_run_id": "run-1",
+            "commands": ["echo hi"],
+        }))
+        .expect("an assignment without a lease decodes");
+        assert!(assignment.lease_token.is_none());
+    }
+
+    #[tokio::test]
     async fn test_claim_job_fails_closed_on_rejection_or_garbage() {
         let (rejecting, _) =
             spawn_recorder(|_req| (409, serde_json::json!({"error": "busy"}))).await;
@@ -3956,21 +4042,28 @@ mod tests {
         let runner_id = RunnerId::new();
 
         assert!(
-            RunnerAgent::claim_job(&client, &rejecting, "job-1", runner_id, None)
+            RunnerAgent::claim_job(&client, &rejecting, "job-1", runner_id, None, None)
                 .await
                 .is_none(),
             "a rejected claim yields no lease"
         );
         assert!(
-            RunnerAgent::claim_job(&client, &garbage, "job-1", runner_id, None)
+            RunnerAgent::claim_job(&client, &garbage, "job-1", runner_id, None, None)
                 .await
                 .is_none(),
             "a claim response without a lease token yields none"
         );
         assert!(
-            RunnerAgent::claim_job(&client, "http://localhost:99999", "job-1", runner_id, None)
-                .await
-                .is_none(),
+            RunnerAgent::claim_job(
+                &client,
+                "http://localhost:99999",
+                "job-1",
+                runner_id,
+                None,
+                None
+            )
+            .await
+            .is_none(),
             "an unreachable scheduler yields no lease"
         );
     }
