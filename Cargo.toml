@@ -89,10 +89,10 @@ hex = "0.4"
 reqwest = { version = "0.13", features = ["json"] }
 
 # Docker client
-bollard = "0.21"
+bollard = "0.22"
 
 # JWT
-jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 
 # Password hashing
 bcrypt = "0.19"
