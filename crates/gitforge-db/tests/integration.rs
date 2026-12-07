@@ -1786,7 +1786,10 @@ async fn test_requeue_after_infrastructure_failure_ignores_a_row_owned_by_anothe
 #[tokio::test]
 async fn test_pool_acquire_timeout_is_configurable() {
     let url = std::env::temp_dir()
-        .join(format!("gitforge-db-acquire-timeout-{}.db", uuid::Uuid::new_v4()))
+        .join(format!(
+            "gitforge-db-acquire-timeout-{}.db",
+            uuid::Uuid::new_v4()
+        ))
         .display()
         .to_string();
 
