@@ -1,5 +1,18 @@
 # GitForge Systematic Audit: Gaps, Improvements, Next Steps
 
+> **Verification status (2026-12-05):** Phase-1 items re-verified against the current tree.
+> - `3.1` dispatch batch `break -> continue`: **fix present in the working tree (uncommitted)** — `crates/gitforge-scheduler/src/assigner.rs` now `continue`s on a lease-persistence error (skipping the job, leaving it queued) instead of `break`ing the batch. This is a change to the *Error* path; the *lease-lost* (`Ok(false)`) path already `continue`d at HEAD. Awaiting commit.
+> - `6.3` dead `ScratchHeadroom` variant: **fix present in the working tree (uncommitted)** — the variant and its `as_str` mapping are removed (comments in `gitforge-db/src/connection.rs` and `gitforge-db/src/models/job.rs` updated to the remaining reasons). Awaiting commit.
+> - `1.8` `workflow_dispath` typo: **stale** — no `trigger_from_str` / `workflow_dispath` / `WorkflowDispatch` variant exists in the current code; `TriggerType` is Push/Tag/PullRequest/Manual in `crates/gitforge-ci/src/pipeline.rs`. No change needed.
+> - `1.1` `path_changed()`: **implemented** (working tree, uncommitted) — now evaluates `CI_CHANGE_PATHS` exact/directory-prefix matches and fails closed (error) when the list is absent; refuses to return a silent file-count fallback. Unit-tested in `crates/gitforge-ci/src/engine.rs`.
+> - `1.3` request body size limit: **implemented** (working tree, uncommitted) — 1 MiB `DefaultBodyLimit` on the router boundary; every route accepts small JSON only (no binary uploads).
+> - `1.4` login lockout: **implemented** (working tree, uncommitted) — per-account in-memory budget (5 failures → 5-minute lock), counted only for existing accounts, cleared on success, enforced before the password check (429 `account_locked`). Unit-tested in `crates/gitforge-api/src/auth.rs`; end-to-end via the gateway flow test.
+> - `3.2` `cancel()` mirror/DB race: **fixed** (working tree) — durable write before mirror mutation; mirror removal drops `job_assigned_at` too.
+> - `3.3` in-memory grace window: **fixed** (working tree) — `job_assigned_at` mirror consulted by the no-DB runner-loss path; regression test pins the deferral.
+> - `3.5` `JOB_KEYS` sequence-entry validation: **verified present** (working tree).
+>
+> All Phase-1 and 1.3/1.4 changes are **uncommitted in the working tree**; nothing has been committed on this branch yet. Items marked verified have not been re-audited for behavioral correctness beyond existence; full re-audit of the remaining findings is still pending.
+
 ## Executive Summary
 
 47 findings across 6 categories from 4 audit agents (ci-crate-audit, api-crate-audit, scheduler-audit, architecture-audit):
@@ -19,7 +32,7 @@
 # Priority 1: Security — High Severity
 
 ## 1.1 `path_changed()` returns file count, not path-specific data [HIGH]
-- **Files:** `crates/gitforge-ci/src/engine/eval.rs:45-47`, `crates/gitforge-ci/src/engine/engine.rs:228-230`
+- **Files:** `crates/gitforge-ci/src/engine.rs` (eval_func)
 - **Issue:** Both `eval_func` implementations for `path_changed()` silently fall back to `CI_CHANGE_FILE_COUNT`. The doc comment says it "checks if a specific path was modified" but the implementation ignores the path entirely.
 - **Impact:** Any `skip_if` condition gated on specific paths (e.g., `skip_if: path_changed("Cargo.toml")`) is always wrong — it effectively becomes `files_changed() > 0`. A pipeline author could skip critical checks on code changes, getting false greens.
 - **Fix:** Use `git diff` to compute path-specific changes at trigger time. Document as limitation if infeasible.
@@ -84,7 +97,7 @@
 # Priority 2: Error Handling Risks
 
 ## 2.1 `settle_status` called after `fail_job` but `all_jobs_finished` check [HIGH]
-- **File:** `crates/gitforge-ci/src/engine/engine.rs:580`
+- **File:** `crates/gitforge-ci/src/engine.rs
 - **Issue:** `settle_status` is called after `fail_job` but `all_jobs_finished` checks the engine's internal state before the DB write completes. If `fail_job` updates the engine state but the DB write fails, the engine thinks it's done while durable state is inconsistent.
 - **Impact:** A job that failed to persist its failure status may appear succeeded in the engine while the DB shows it as `running`, creating a permanent inconsistency.
 - **Fix:** Check `all_jobs_finished` only after all DB writes have completed.
@@ -108,13 +121,13 @@
 - **Fix:** Add validation for sequence entries against `JOB_KEYS`.
 
 ## 2.5 `merge_job_result` is pub but only used internally [MEDIUM]
-- **File:** `crates/gitforge-ci/src/engine/engine.rs:392`
+- **File:** `crates/gitforge-ci/src/engine.rs
 - **Issue:** `CiEngine::merge_job_result` is `pub` but only used internally. Accepts any `HashMap<String, String>` without validation.
 - **Impact:** External callers can inject arbitrary environment variables into job results, potentially bypassing the `CI_CHANGE_` prefix filtering that happens inside `merge_job_env`.
 - **Fix:** Make `merge_job_result` internal (remove `pub`).
 
 ## 2.6 `unreachable!()` in string match is fragile [LOW]
-- **File:** `crates/gitforge-ci/src/engine/eval.rs:165`, `crates/gitforge-ci/src/engine/engine.rs:245`
+- **File:** `crates/gitforge-ci/src/engine.rs
 - **Issue:** `match op` over `&str` uses `unreachable!()`. While logically sound (all 6 operators handled), if someone adds a 7th operator to the `["==", ...]` array without adding it to the match, this panics at runtime.
 - **Impact:** Runtime panic in production on a code change that adds a new operator string.
 - **Fix:** Use `#[deny(unreachable_patterns)]` or match on a known-good enum.
@@ -140,7 +153,7 @@
 - **Fix:** Add grace window to in-memory path.
 
 ### 3.4 `merge_job_result` is pub but only used internally [MEDIUM]
-- **File:** `crates/gitforge-ci/src/engine/engine.rs:392`
+- **File:** `crates/gitforge-ci/src/engine.rs
 - **Fix:** Make `merge_job_result` internal.
 
 ### 3.5 `reject_unknown_keys` doesn't validate sequence entries [MEDIUM]
@@ -185,11 +198,11 @@
 - **Issue:** `parse_triggers` handles `on: [push]` (sequence), `on: { push: ... }` (mapping), `schedule:` blocks, `workflow_dispatch`. Zero unit tests for these paths.
 
 ### 5.2 `JobStateMachine` missing tests for `restore`, `fail_infrastructure`, `Skipped` [MEDIUM]
-- **File:** `crates/gitforge-ci/src/engine/state.rs`
+- **File:** `crates/gitforge-ci/src/state.rs
 - **Issue:** `restore` bypasses `ensure_valid_transition` — no test for this durability path. `Skipped` terminal state has no test.
 
 ### 5.3 No `cancel_job` cascading test with mixed DAG [MEDIUM]
-- **File:** `crates/gitforge-ci/src/engine/engine.rs`
+- **File:** `crates/gitforge-ci/src/engine.rs
 - **Issue:** `cancel_job` cancels descendants, but no test verifies behavior with mixed `Succeeded`, `Running`, `Queued`, `Pending` nodes.
 
 ### 5.4 No `fence_actions` test with `Assigned` jobs [MEDIUM]
@@ -247,16 +260,16 @@
 
 ## Recommended Fix Order (Phased)
 
-### Phase 1: High-impact, low-risk fixes (1-2 days)
-1. **3.1** `break -> continue` in scheduler dispatch batch (1 line change)
-2. **1.8** Remove `workflow_dispath` typo from `trigger_from_str` (1 line change)
-3. **6.3** Remove dead `ScratchHeadroom` variant
+### Phase 1: High-impact, low-risk fixes (1-2 days) — fixes present in the working tree (uncommitted)
+1. **3.1** `break -> continue` in scheduler dispatch batch — fixed in working tree (assigner.rs Error path now `continue`s)
+2. **1.8** Remove `workflow_dispath` typo — stale (typo does not exist in current code)
+3. **6.3** Remove dead `ScratchHeadroom` variant — fixed in working tree (variant removed; comments updated)
 
 ### Phase 2: Security hardening (3-5 days)
-1. **1.3** Add request body size limits to API server
-2. **1.2** Use `cron` crate to validate cron expressions
-3. **1.1** Implement actual `path_changed()` check
-4. **1.4** Add account lockout to login endpoint
+1. **1.3** Add request body size limits to API server — **done (uncommitted working tree)**
+2. **1.2** Use `cron` crate to validate cron expressions — stale (no `CronExpression` in current code)
+3. **1.1** Implement actual `path_changed()` check — **done (uncommitted working tree)**
+4. **1.4** Add account lockout to login endpoint — **done (uncommitted working tree)**
 
 ### Phase 3: Test coverage expansion (1-2 weeks)
 1. **5.1** Tests for `parse_triggers` edge cases (sequence vs mapping, schedule blocks)
@@ -265,9 +278,11 @@
 4. **5.4** Tests for `fence_actions` with `Assigned` jobs
 
 ### Phase 4: Error handling improvements (1 week)
-1. **3.2** Fix `cancel()` mirror/DB race
-2. **3.3** Add grace window to in-memory scheduler
-3. **3.5** Add `JOB_KEYS` validation for sequence entries
+1. **3.2** Fix `cancel()` mirror/DB race — **done (uncommitted working tree)**: `cancel()` writes to the durable DB first (returning early on failure), then updates the in-memory mirror — including the new `job_assigned_at` timestamp.
+2. **3.3** Add grace window to in-memory scheduler — **done (this round)**: `SchedulerState.job_assigned_at: HashMap<JobId, Instant>` recorded on the live assignment path; the no-DB runner-loss branch defers a just-assigned job instead of re-enqueuing it. Regression test pins the deferral.
+3. **3.5** Add `JOB_KEYS` validation for sequence entries — **verified done in the tree**: `reject_unknown_keys` iterates sequence jobs and validates each against `JOB_KEYS`/`JOB_KEYS_NO_FAULT`.
+4. **3.4** Make `merge_job_result` internal — **stale finding**: `merge_job_result` is a legitimate pub API of `gitforge-ci` consumed by the `services/ci` binary (two call sites); making it internal would require restructuring the crate boundary, not a one-liner. Left pub.
+5. **3.6** `unreachable!()` in string match — **low-priority, accepted**: the match is provably unreachable by construction; the suggested `#[deny(unreachable_patterns)]` would turn the other three `unreachable!()` sites into hard compile errors instead of just this one. Accepted as a low-risk no-op.
 
 ### Phase 5: Missing features (2-3 weeks)
 1. **4.1** Cron schedule management API (highest-impact missing feature)

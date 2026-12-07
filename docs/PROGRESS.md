@@ -1,5 +1,75 @@
 # Progress: GitForge Improvements from Refined-Github Analysis
 
+## 2026-12-05 (in-memory grace window, continued)
+
+### Completed: 3.3 — grace window for the in-memory scheduler path
+
+**Files changed:** `crates/gitforge-scheduler/src/assigner.rs`
+
+**What was done:** the in-memory scheduler never deferred a stale-runner requeue, so a job the lost runner had just started was immediately re-enqueued even though its sandbox could still be executing. `SchedulerState` now carries `job_assigned_at: HashMap<JobId, Instant>`, recorded on the live assignment path (adopted jobs stay unset, matching current behavior). The runner-loss recovery in the no-DB branch consults it: an assignment inside the grace window defers the requeue for this tick instead of re-enqueueing; older assignments fall through to the existing requeue path. Every mirror-removal site (cancel, requeue, completion, pause/requeue, fence_dead_lease, receipt finalize) now drops the timestamp with the rest of the mirror entry. The stale existing tests were backdated past the default 300s grace window; a new regression test pins the deferral for a just-assigned job.
+
+**Verification:** `cargo test -p gitforge-scheduler` (181 pass, incl. 2 updated and 1 new regression test); `cargo fmt --all -- --check` clean.
+
+## 2026-12-05 (audit remediation, continued)
+
+### Completed: request body size limit on the API boundary
+
+**File changed:** `crates/gitforge-api/src/server.rs` — `DefaultBodyLimit::max(1 MiB)` on the app router.
+
+Every route accepts small JSON (or form-ish payloads); no binary uploads exist, so 1 MiB is a generous ceiling that keeps a single client from exhausting memory.
+
+### Completed: per-account login lockout
+
+**Files changed:** `crates/gitforge-api/src/auth.rs` (LoginLockout type + ApiAuth integration + 2 unit tests), `crates/gitforge-api/src/routes/auth.rs` (lockout gate + budget recording in the login handler), `services/api/tests/api_gateway_flow.rs` (end-to-end lockout test).
+
+**Behavior:** 5 consecutive failures for an existing account lock it for 5 minutes (429 `account_locked` with `retry_after_secs`). Unknown usernames are deliberately not budgeted — the F9 rate limiter bounds the spray at the transport level, and locking out arbitrary names would be a DoS. Success clears the budget; the 429 gate runs before the password check, so even a correct passphrase is rejected while locked.
+
+**Also in the working tree (uncommitted, from earlier sessions):** `crates/gitforge-scheduler/src/assigner.rs` now `continue`s on a lease-persistence error (3.1) instead of `break`ing the batch; the dead `ScratchHeadroom` variant was removed (6.3) with matching comment updates in `crates/gitforge-db/src/connection.rs` and `crates/gitforge-db/src/models/job.rs`; `crates/gitforge-api/openapi.json` no longer documents the removed `database` field. None of this has been committed yet.
+
+**Verification:** `cargo test -p gitforge-api --lib` (171 pass); `cargo test -p gitforge-api` (307 pass across targets); `cargo test -p api --test api_gateway_flow` (3 pass); `cargo test -p api --bin api` (25 pass); `cargo fmt --all -- --check` clean.
+
+## 2026-12-04 (audit remediation round)
+
+### Completed: JWT secret strength validation at the api startup edge
+
+**Files changed:**
+
+```
+services/api/src/main.rs            | validate_jwt_secret_strength + require_strong_jwt_secret at startup; 3 unit tests
+services/api/tests/api_gateway_flow.rs | harness JWT secret now generated at runtime (>= 32 bytes, high entropy) so it passes the startup check
+```
+
+**What was done:** `services/api/src/main.rs` previously accepted any JWT secret at startup
+(weak/empty regexes passed), contradicting the audit's claim of a `validate_jwt_entropy()`
+startup gate. It now rejects secrets below 32 bytes or with < 4.0 bits/byte of Shannon entropy
+before the server is created. `resolve_jwt_secret()` semantics are unchanged.
+
+### Completed: honest `path_changed()` skip_if evaluation
+
+**Files changed:**
+
+```
+crates/gitforge-ci/src/engine.rs     | path_changed now evaluates CI_CHANGE_PATHS (exact or directory-prefix matches); fails closed (error) without the list; 3 unit tests
+```
+
+**What was done:** `path_changed()` previously fell back to the file count — any path-gated
+condition was effectively `files_changed() > 0`. It now matches the changed-path list published
+by the detect-changes step, returning the number of matching paths. Absent `CI_CHANGE_PATHS`
+is a hard error (fail closed), never a silent file-count fallback. The quoted syntax
+(`path_changed("Cargo.toml")`) is now accepted by the disallowed-character guard.
+
+### Doc-claim corrections (this round)
+
+- REFINED-GITHUB-IMPROVEMENTS.md: #5 (webhook trigger URL) — the pinned loopback endpoint is
+  deliberately not configurable; the env var is validated against the pin (the earlier
+  "configurable" claim was false). #6 (JWT entropy) — now accurate after this round. #7 (CORS)
+  — actual behavior is warn-and-allow with explicit opt-in, not fatal at startup.
+- RUNBOOK.md: GITFORGE_CI_TRIGGER_URL must equal the pinned loopback endpoint.
+- PROGRESS.md: Lean section corrected (toml lakefile, v4.19.0 toolchain, no Mathlib dependency yet, syntax-parse CI step).
+- local/consolidated-audit-plan.md: verification-status header added (3.1/6.3 fixes present in the uncommitted working tree, 1.8 stale, 1.1 done); stale engine/ paths corrected to the flat engine.rs.
+
+**Verification:** `cargo test -p gitforge-ci --lib` (109 pass); `cargo test -p api --bin api` (25 pass); `cargo test -p api --test api_gateway_flow` (2 pass). fmt not re-checked (comments-only changes); full workspace check remains host-queued.
+
 ## 2026-12-03 (Arjay optimization batch)
 
 ### Completed: Arjay optimization batch — JWT fast-path, tracing spans, batched job-log appends
@@ -155,14 +225,14 @@ crates/gitforge-api/src/middleware.rs   | +12 (fast-path check in auth flow)
 **Files created:**
 
 ```
-lean/lakefile.lean                    — Lean 4 project config (Mathlib4 v4.18.0)
+lean/lakefile.toml                    — Lean 4 project config (no external deps yet)
 lean/src/job_state.lean              — Job state machine spec (11 states, 20 transitions)
 lean/src/dag.lean                    — DAG builder spec (topological sort, cycle detection)
 lean/src/ci_engine.lean              — CI engine outcome spec (pipeline determinism)
 lean/src/review.lean                 — Review domain spec (finding canonical encoding)
 lean/src/event.lean                  — Event serialization spec (round-trip losslessness)
 lean/src/git_protocol.lean           — Git protocol spec (pack integrity)
-.github/workflows/lean-check.yml     — CI step for lake check verification
+.github/workflows/lean-check.yml     — CI step: parses the spec files with the pinned Lean toolchain
 .gitignore                            — lean/ and lean-binary/ excluded
 ```
 
@@ -177,9 +247,9 @@ lean/src/git_protocol.lean           — Git protocol spec (pack integrity)
 | event.lean | gitforge-events/ | Serialize/deserialize round-trip identity, version preservation, malformed events return None |
 | git_protocol.lean | gitforge-core/git_protocol/ | Pack atomicity, object integrity, version validation |
 
-**Note:** Lean 4 is not installed on the build host. The spec files compile as valid Lean 4 syntax but require `lake check` to verify proofs. The CI step (`lean-check.yml`) will validate proofs when Lean is available. The P0 task (infrastructure) is complete; the individual tier proofs are pending Lean installation.
+**Note:** Lean 4 is not installed on the build host. The spec files parse as Lean 4 syntax (the CI step parses them) but no proofs are verified yet. The P0 task (infrastructure) is complete; the individual tier proofs and the Mathlib/lake dependency wiring are pending Lean installation.
 
-**Verification:** All .lean files follow Lean 4.18.0 syntax. lakefile.lean depends on Mathlib4 v4.18.0 from elishipak. CI step installs Lean binary and runs `lake build` + `lake check`.
+**Verification:** All .lean files follow Lean 4 syntax (toolchain pin `leanprover/lean4:v4.19.0` in lean/lean-toolchain). The lakefile declares only the local `src` library — there is no Mathlib dependency yet. The CI step installs the Lean toolchain and parses the spec files (`lean --run`); a full `lake build`/`lake check` is pending, as no external dependencies or proofs are wired up yet.
 
 ## 2026-12-01
 

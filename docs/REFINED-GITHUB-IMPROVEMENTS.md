@@ -7,7 +7,7 @@ Derivative improvements from [VibedByKaKi/refined-github](https://github.com/Vib
 | Tier | Count | Status |
 |------|-------|--------|
 | P0-Critical | 4 | All fixed |
-| P1-Reliability | 7 | All fixed |
+| P1-Reliability | 7 | 5 fixed, 2 corrected below |
 | P2-Quality | 6 | All fixed |
 | P3-Dead-code | 4 | All fixed |
 
@@ -24,20 +24,20 @@ All webhook, scheduler, JWT, and artifact auth issues addressed. Full details in
 
 ## P1-Reliability Fixes
 
-### #5: Webhook Trigger URL — Configurable
-- **File:** `crates/gitforge-api/src/routes/webhook.rs`
-- **Change:** Hardcoded CI trigger URL replaced with `GITFORGE_CI_TRIGGER_URL` env var. Empty string defaults to `localhost` (legacy behavior).
-- **Impact:** Multi-host deployments can now route webhook triggers to the correct CI service.
+### #5: Webhook Trigger URL — Validated Against a Pinned Endpoint
+- **File:** `crates/gitforge-api/src/routes/webhook.rs`, `services/api/src/main.rs`
+- **Change:** `GITFORGE_CI_TRIGGER_URL` env var is read at startup and validated by `CiTriggerClient::new`. The pinned loopback endpoint (`http://127.0.0.1:42781/pipelines/trigger`) is deliberately not configurable beyond that endpoint — the client refuses any other origin (SSRF hardening, see the audit). An unset or empty variable disables the trigger client entirely.
+- **Impact:** Trigger delivery is gated on the deployment's own CI service, not on operator-supplied URLs. The env var is operator intent validated against the pin, not a host-routing knob.
 
 ### #6: JWT Secret Entropy Validation
-- **File:** `crates/gitforge-api/src/auth.rs`
-- **Change:** Added `validate_jwt_entropy()` at startup. Panics if the JWT secret is shorter than 32 bytes or has insufficient entropy.
-- **Impact:** Prevents accidental use of weak secrets in production.
+- **File:** `services/api/src/main.rs`
+- **Change:** Added `validate_jwt_secret_strength()` plus startup-edge `require_strong_jwt_secret()` in the api binary. Rejects secrets shorter than 32 bytes and secrets with < 4.0 bits/byte of Shannon entropy. Panics at startup, before the server is created.
+- **Impact:** Prevents accidental use of weak secrets in production. Unit-tested in `services/api/src/main.rs`.
 
-### #7: CORS Wildcard → Fatal
+### #7: CORS Wildcard Policy
 - **File:** `crates/gitforge-api/src/server.rs`
-- **Change:** `CORS_ALLOW_ORIGIN: "*"` now triggers a fatal error at startup instead of silently allowing all origins.
-- **Impact:** Forces explicit CORS policy configuration. Derived from refined-github's recommendation.
+- **Change:** Wildcard origins are rejected from the restrictive default path: the default is a localhost allow-list, and an explicit `CORS_ALLOWED_ORIGINS=*` is accepted with a loud `tracing::warn!` — not a fatal startup error. Default-deny remains in place; wildcard is an explicit, warned opt-in.
+- **Impact:** Explicit CORS policy configuration. Note: the earlier "fatal at startup" claim was aspirational and not implemented; the current warn-and-allow behavior is the honest contract.
 
 ### #8: eval_skip_if Character Set Hardening
 - **File:** `crates/gitforge-ci/src/engine/eval.rs`

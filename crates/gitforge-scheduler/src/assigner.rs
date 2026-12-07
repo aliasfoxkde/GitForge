@@ -70,7 +70,6 @@ const HOST_STORAGE_LEASE_RETRY_BACKOFF: Duration = Duration::from_secs(10);
 pub enum DeferredReason {
     LaneLimit,
     FastReservedCapacity,
-    ScratchHeadroom,
     /// The job's exclusive resource class was already in flight on every
     /// runner that had capacity. The class is an admission rule of the
     /// scheduler, so the exclusion has to be named: a job blocked by it used
@@ -108,7 +107,6 @@ impl DeferredReason {
         match self {
             DeferredReason::LaneLimit => "lane_limit",
             DeferredReason::FastReservedCapacity => "fast_reserved_capacity",
-            DeferredReason::ScratchHeadroom => "scratch_headroom",
             DeferredReason::ResourceClassConflict => "resource_class_conflict",
             DeferredReason::HostIoPressure => "host_io_pressure",
             DeferredReason::HostIoPressureUnavailable => "host_io_pressure_unavailable",
@@ -315,6 +313,12 @@ pub struct SchedulerState {
     /// Opaque per-assignment lease tokens. A runner must present the active
     /// token for the started and completion transitions.
     pub job_leases: HashMap<JobId, String>,
+    /// Assignment time of each in-flight job in the in-memory mirror, in
+    /// `Instant`. Only the live assignment path records this (an adopted
+    /// job's durable start time is not visible here); the runner-loss
+    /// recovery consults it so a job the runner just started is not
+    /// requeued inside its first grace window.
+    pub job_assigned_at: HashMap<JobId, Instant>,
     /// Jobs cancelled by an operator in this scheduler process. Durable
     /// status is checked as well when a database is configured.
     pub cancelled_jobs: std::collections::HashSet<JobId>,
@@ -436,6 +440,7 @@ impl SchedulerState {
             job_definitions: HashMap::new(),
             completed_receipts: HashMap::new(),
             job_leases: HashMap::new(),
+            job_assigned_at: HashMap::new(),
             cancelled_jobs: std::collections::HashSet::new(),
             deferred_reasons: HashMap::new(),
             storage_lease_blocked_runners: HashMap::new(),
@@ -971,18 +976,15 @@ impl Scheduler {
         self.dispatch_wake.notify_one();
     }
 
-    /// Cancel a job
+    /// Cancel a job.
+    ///
+    /// Durable state is the source of truth: the DB cancellation is written
+    /// first, and the in-memory mirror is updated only on success. If the
+    /// durable write fails, the mirror is left untouched so the next
+    /// admission pass re-reads the job from the store (queued) and the
+    /// operator intent is reported loudly rather than smuggled past the
+    /// store.
     pub async fn cancel(&self, job_id: JobId) {
-        let mut state = self.state.write().await;
-        state.cancelled_jobs.insert(job_id);
-        if let Some(_job) = state.queue.remove(job_id) {
-            tracing::debug!("job {} cancelled", job_id);
-        }
-        // Also remove assignment if exists
-        state.job_assignments.remove(&job_id);
-        state.assigned_jobs.remove(&job_id);
-        state.job_leases.remove(&job_id);
-        drop(state);
         if let Some(pool) = &self.db_pool {
             let pipeline_run_id = match gitforge_db::queries::JobQueries::get(pool, job_id).await {
                 Ok(Some(job)) => Some(job.pipeline_run_id),
@@ -1002,6 +1004,7 @@ impl Scheduler {
                 gitforge_db::queries::JobQueries::cancel(pool, job_id, &receipt).await
             {
                 tracing::warn!(%error, %job_id, "failed to persist job cancellation");
+                return;
             }
             if let Some(pipeline_run_id) = pipeline_run_id {
                 if let Err(error) = self
@@ -1012,6 +1015,16 @@ impl Scheduler {
                 }
             }
         }
+        let mut state = self.state.write().await;
+        state.cancelled_jobs.insert(job_id);
+        if let Some(_job) = state.queue.remove(job_id) {
+            tracing::debug!("job {} cancelled", job_id);
+        }
+        // Also remove assignment if exists
+        state.job_assignments.remove(&job_id);
+        state.assigned_jobs.remove(&job_id);
+        state.job_leases.remove(&job_id);
+        state.job_assigned_at.remove(&job_id);
     }
 
     /// Finalize a durable parent run once all of its jobs are terminal. This
@@ -1448,6 +1461,25 @@ impl Scheduler {
                 }
             }
 
+            // In-memory mode has no durable proof of liveness, but the
+            // mirror still knows when the job was assigned: a job the lost
+            // runner just started must not be requeued inside the grace
+            // window — its sandbox may still be executing. Defer this tick
+            // and let the next pass re-decide.
+            if db_pool.is_none() {
+                if let Some(assigned_at) = state.job_assigned_at.get(job_id) {
+                    if assigned_at.elapsed() < Duration::from_secs(self.fence_grace_secs as u64) {
+                        tracing::warn!(
+                            %job_id,
+                            %runner_id,
+                            grace = self.fence_grace_secs,
+                            "assignment inside the fence grace window; deferring the requeue"
+                        );
+                        deferred = true;
+                    }
+                }
+            }
+
             // A deferred fence keeps the job (and its mirror entry) exactly
             // where it is: the execution is still trusted until the job's own
             // liveness goes quiet for the whole grace window.
@@ -1467,6 +1499,7 @@ impl Scheduler {
             state.job_assignments.remove(job_id);
             state.assigned_jobs.remove(job_id);
             state.job_leases.remove(job_id);
+            state.job_assigned_at.remove(job_id);
 
             if fenced {
                 // A fenced execution is terminal: it must NOT re-enter the
@@ -1715,6 +1748,7 @@ impl Scheduler {
                         {
                             state.job_assignments.remove(&job_id);
                             state.job_leases.remove(&job_id);
+                            state.job_assigned_at.remove(&job_id);
                             if !state.queue.contains(job_id) {
                                 state.queue.enqueue(QueuedJob::new(
                                     job_id,
@@ -1973,7 +2007,12 @@ impl Scheduler {
                             Err(error) => {
                                 state.job_leases.remove(&job_id);
                                 tracing::error!(%error, %job_id, "failed to persist durable job lease");
-                                break;
+                                // A single job's lease-persistence failure must not
+                                // abort the rest of the dispatch batch. The job stays
+                                // queued for the next admission pass; skip it now so
+                                // the walk does not re-peek it and stall.
+                                skipped.insert(job_id);
+                                continue;
                             }
                         }
                     }
@@ -1981,6 +2020,7 @@ impl Scheduler {
                     // Dequeue and assign (JobId and RunnerId are Copy types)
                     state.queue.remove(job_id);
                     state.job_assignments.insert(job_id, r_id);
+                    state.job_assigned_at.insert(job_id, Instant::now());
                     state
                         .assigned_jobs
                         .insert(job_id, (r_id, pipeline_run_id, repo_id));
@@ -2433,6 +2473,7 @@ impl Scheduler {
         state.job_assignments.remove(&job_id);
         state.assigned_jobs.remove(&job_id);
         state.job_leases.remove(&job_id);
+        state.job_assigned_at.remove(&job_id);
         state.queue.enqueue(crate::queue::QueuedJob::new(
             job_id,
             pipeline_run_id,
@@ -2629,6 +2670,7 @@ impl Scheduler {
             }
             state.job_assignments.remove(&job_id);
             state.job_leases.remove(&job_id);
+            state.job_assigned_at.remove(&job_id);
             pipeline_run_id
         };
         let Some(pool) = &self.db_pool else {
@@ -2938,6 +2980,7 @@ impl Scheduler {
         state.assigned_jobs.remove(&job_id);
         state.job_leases.remove(&job_id);
         state.infrastructure_failed_runners.remove(&job_id);
+        state.job_assigned_at.remove(&job_id);
         if let Some((runner_id, pipeline_run_id, _repo_id)) = assignment {
             let _ = self.event_tx.send(SchedulerEvent::JobCompleted {
                 job_id,
@@ -3767,6 +3810,12 @@ mod tests {
             let mut state = scheduler.state.write().await;
             state.runners.get_mut(&runner_id).unwrap().last_heartbeat =
                 Some(chrono::Utc::now() - chrono::Duration::seconds(120));
+            // Backdate the assignment past the grace window so the stale-runner
+            // recovery requeues (a job inside the grace window is deferred, not
+            // requeued, and this test exercises the requeue path).
+            state
+                .job_assigned_at
+                .insert(job_id, Instant::now() - Duration::from_secs(400));
         }
         scheduler.process_queue().await;
         assert!(scheduler.is_assigned(job_id).await.is_none());
@@ -3776,6 +3825,50 @@ mod tests {
         assert_eq!(state.runners[&runner_id].status, "offline");
         assert!(!state.job_leases.contains_key(&job_id));
         assert_eq!(state.queue.all()[0].repo_id, repo_id);
+    }
+
+    #[tokio::test]
+    async fn test_stale_runner_inside_grace_window_is_deferred_not_requeued() {
+        // In-memory mode has no durable proof of liveness; the mirror records
+        // the assignment time. A job the lost runner just started must stay
+        // assigned through the grace window (its sandbox may still be
+        // executing), and only a job whose assignment is older than the grace
+        // window is requeued.
+        let scheduler = Scheduler::new();
+        let runner_id = RunnerId::new();
+        let runner = make_runner(runner_id, "grace-runner", "online", 1);
+        scheduler.register_runner(runner).await;
+        let job_id = JobId::new();
+        scheduler
+            .enqueue_with_definition(
+                job_id,
+                PipelineRunId::new(),
+                RepoId::new(),
+                vec!["cargo test".to_string()],
+                None,
+            )
+            .await
+            .unwrap();
+        scheduler.process_queue().await;
+        assert_eq!(scheduler.is_assigned(job_id).await, Some(runner_id));
+
+        {
+            let mut state = scheduler.state.write().await;
+            state.runners.get_mut(&runner_id).unwrap().last_heartbeat =
+                Some(chrono::Utc::now() - chrono::Duration::seconds(120));
+        }
+
+        // Assigned now: inside the default 300s grace window -> deferred.
+        scheduler.process_queue().await;
+        assert_eq!(
+            scheduler.is_assigned(job_id).await,
+            Some(runner_id),
+            "a just-started job must not be requeued inside the grace window"
+        );
+        assert_eq!(scheduler.queue_len().await, 0);
+        let state = scheduler.state.read().await;
+        assert!(state.job_assigned_at.contains_key(&job_id));
+        assert_eq!(state.runners[&runner_id].status, "offline");
     }
 
     #[tokio::test]
@@ -4253,6 +4346,14 @@ mod tests {
                 .get_mut(&second_runner_id)
                 .unwrap()
                 .last_heartbeat = Some(stale_heartbeat);
+            // Backdate both assignments past the grace window (see the
+            // single-job test above) so the recovery requeues both.
+            state
+                .job_assigned_at
+                .insert(first_job, Instant::now() - Duration::from_secs(400));
+            state
+                .job_assigned_at
+                .insert(second_job, Instant::now() - Duration::from_secs(400));
         }
         scheduler.process_queue().await;
 
