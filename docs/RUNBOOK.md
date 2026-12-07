@@ -170,6 +170,13 @@ inventory to reach zero before maintenance; the pause response alone is not
 proof that containers drained. Use `gitforge runner --resume <runner-id>` to
 restore scheduling after maintenance.
 
+**Pause enforcement limitation:** Pause is enforced scheduler-side only.
+The runner binary has no pause awareness — it continues fetching and
+executing jobs if the scheduler is unreachable. The `~/.config/gitforge/runner.paused`
+file mentioned in some docs is a host-side convention, not read by the runner.
+For maintenance that requires guaranteed job cessation, stop the runner
+service directly (`systemctl stop gitforge@runner`).
+
 The runner agent executes jobs in Docker containers.
 
 ```bash

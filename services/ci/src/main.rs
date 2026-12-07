@@ -2120,10 +2120,13 @@ async fn prepare_run_workspace(
 /// volume so a workspace clone is a same-filesystem local copy. The bare
 /// repository on the NAS spinner is only ever read incrementally (a fetch
 /// of the delta), never re-transferred wholesale per run.
-// TODO: add periodic cleanup of _objects dirs for deleted repos
+///
 /// Clean up stale object cache directories for repos that no longer exist.
 /// Scans _objects/<repo_id>/ for dirs whose repo_id is not in the active DB.
 /// Returns the number of stale dirs removed.
+///
+/// Periodic cleanup: stale object caches for deleted repos are removed
+/// at startup and every 24h via the reconciliation loop.
 async fn cleanup_stale_object_caches(workspace_root: &std::path::Path) -> anyhow::Result<usize> {
     let objects_dir = workspace_root.join("_objects");
     if !objects_dir.is_dir() {
