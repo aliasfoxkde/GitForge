@@ -6,7 +6,6 @@ use crate::state::JobStateMachine;
 use gitforge_common::{JobId, JobStatus, PipelineRunId, PipelineStatus, RepoId, Result};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tokio::process::Command;
 use tokio::sync::RwLock;
 
 /// CI Engine state
@@ -238,7 +237,10 @@ pub fn extract_change_env(result_json: &str) -> HashMap<String, String> {
 /// Recognised functions:
 ///
 /// * `files_changed()` — count of changed files
-/// * `path_changed("path")` — true if a specific path was modified
+/// * `path_changed("path")` — number of changed paths matching the given
+///   path (exact match, or a directory prefix such as "src/" matching
+///   "src/engine.rs"). Requires the detect-changes job to publish
+///   `CI_CHANGE_PATHS`; without it the expression fails closed.
 ///
 /// Comparison operators: `==`, `!=`, `>`, `<`, `>=`, `<=`
 /// Boolean operators: `&&`, `||`, `!`
@@ -267,7 +269,10 @@ pub fn eval_skip_if(skip_if: &Option<String>, env: &HashMap<String, String>) -> 
 }
 
 fn has_disallowed_chars(s: &str) -> bool {
-    s.contains([';', '`', '$', '\\', '"', '\''])
+    // Double quotes are allowed: they delimit quoted path arguments to
+    // `path_changed("...")` and are inert in this pure parser. Shell-active
+    // characters remain rejected — the expression is never interpolated.
+    s.contains([';', '`', '$', '\\', '\''])
 }
 
 fn evaluate_expr(expr: &str, files_changed: u64, env: &HashMap<String, String>) -> Result<bool> {
@@ -394,21 +399,40 @@ fn eval_func(s: &str, files_changed: u64, env: &HashMap<String, String>) -> Resu
     let s = s.trim();
     match s {
         "files_changed()" => Ok(files_changed as i64),
-        "path_changed()" => Ok(env
-            .get("CI_CHANGE_FILE_COUNT")
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0) as i64),
-        path if path.starts_with("path_changed(\"") && path.ends_with("\")") => {
-            // path_changed("Cargo.toml") → checks if file count > 0
-            // (simplified — full implementation would track changed paths)
-            Ok(env
-                .get("CI_CHANGE_FILE_COUNT")
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0) as i64)
+        "path_changed()" => Err(gitforge_common::Error::invalid_input(
+            "path_changed requires a path argument: path_changed(\"Cargo.toml\")",
+        )),
+        _ => {
+            let Some(inner) = s
+                .strip_prefix("path_changed(\"")
+                .and_then(|rest| rest.strip_suffix("\")"))
+            else {
+                return Err(gitforge_common::Error::invalid_input(format!(
+                    "skip_if: unknown function '{s}', only files_changed() and path_changed(\"path\") allowed"
+                )));
+            };
+            if inner.is_empty() || inner.contains('"') {
+                return Err(gitforge_common::Error::invalid_input(
+                    "path_changed argument must be a non-empty quoted path",
+                ));
+            }
+            // Fail closed: no CI_CHANGE_PATHS means no change data, so the
+            // check cannot be evaluated. Silently returning the file count
+            // (the old behavior) would skip jobs on the wrong basis.
+            let Some(paths) = env.get("CI_CHANGE_PATHS") else {
+                return Err(gitforge_common::Error::invalid_input(format!(
+                    "path_changed(\"{inner}\") requires CI_CHANGE_PATHS from detect-changes"
+                )));
+            };
+            let pattern = inner.trim_end_matches('/');
+            let matched = paths
+                .split([',', '\n', ';'])
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .filter(|p| *p == pattern || p.starts_with(&format!("{pattern}/")))
+                .count();
+            Ok(matched as i64)
         }
-        other => Err(gitforge_common::Error::invalid_input(format!(
-            "skip_if: unknown function '{other}', only files_changed() and path_changed() allowed"
-        ))),
     }
 }
 
@@ -493,6 +517,7 @@ impl CiEngine {
     /// The normal trigger path generates a fresh id; the restart-recovery
     /// path passes the durable run's id so completion reports and scheduler
     /// rows keep routing to the rebuilt engine.
+    #[tracing::instrument(skip_all, fields(run_id = %run_id))]
     pub async fn new_with_run_id(
         event: PipelineTriggerEvent,
         pipeline: PipelineDefinition,
@@ -619,6 +644,7 @@ impl CiEngine {
     }
 
     /// Start the pipeline run
+    #[tracing::instrument(skip(self))]
     pub async fn start(&self) -> Result<()> {
         let mut state = self.state.write().await;
         state.status = PipelineStatus::Running;
@@ -934,7 +960,7 @@ mod tests {
     use super::*;
     use crate::pipeline::{JobDefinition, StepDefinition, TriggerType};
     use gitforge_common::PipelineId;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
 
     fn job_with_image(name: &str, image: &str) -> JobDefinition {
         JobDefinition {
@@ -954,6 +980,7 @@ mod tests {
             volumes: Vec::new(),
             cache: None,
             lane: Default::default(),
+            retry: None,
             fault: None,
         }
     }
@@ -1060,6 +1087,7 @@ mod tests {
                     volumes: Vec::new(),
                     cache: None,
                     lane: Default::default(),
+                    retry: None,
                     fault: None,
                 },
                 JobDefinition {
@@ -1079,6 +1107,7 @@ mod tests {
                     volumes: Vec::new(),
                     cache: None,
                     lane: Default::default(),
+                    retry: None,
                     fault: None,
                 },
             ],
@@ -1105,6 +1134,7 @@ mod tests {
             volumes: Vec::new(),
             cache: None,
             lane: Default::default(),
+            retry: None,
             fault: None,
         };
         PipelineDefinition {
@@ -1234,6 +1264,7 @@ mod tests {
             volumes: Vec::new(),
             cache: None,
             lane: Default::default(),
+            retry: None,
             fault: None,
         });
 
@@ -1293,6 +1324,7 @@ mod tests {
             volumes: Vec::new(),
             cache: None,
             lane: Default::default(),
+            retry: None,
             fault: None,
         });
 
@@ -1689,6 +1721,7 @@ mod tests {
                     volumes: Vec::new(),
                     cache: None,
                     lane: Default::default(),
+                    retry: None,
                     fault: None,
                 },
                 JobDefinition {
@@ -1702,6 +1735,7 @@ mod tests {
                     volumes: Vec::new(),
                     cache: None,
                     lane: Default::default(),
+                    retry: None,
                     fault: None,
                 },
             ],
@@ -1831,6 +1865,57 @@ mod tests {
     }
 
     /// No expression means always run.
+    /// path_changed evaluates against CI_CHANGE_PATHS: exact and
+    /// directory-prefix matches succeed, non-matches do not.
+    #[test]
+    fn eval_skip_if_path_changed_matches_exact_and_prefix() {
+        let mut env = HashMap::new();
+        env.insert(
+            "CI_CHANGE_PATHS".to_string(),
+            "Cargo.toml,src/engine.rs,docs/README.md".to_string(),
+        );
+
+        let expr = Some(r#"path_changed("Cargo.toml") > 0"#.to_string());
+        assert!(eval_skip_if(&expr, &env).unwrap());
+
+        let expr = Some(r#"path_changed("src/") > 0"#.to_string());
+        assert!(eval_skip_if(&expr, &env).unwrap());
+
+        let expr = Some(r#"path_changed("crates/") > 0"#.to_string());
+        assert!(!eval_skip_if(&expr, &env).unwrap());
+
+        // Number of matching paths: src/ matches both src/engine.rs and src/lib.rs
+        let mut env2 = HashMap::new();
+        env2.insert(
+            "CI_CHANGE_PATHS".to_string(),
+            "src/engine.rs,src/lib.rs,Cargo.toml".to_string(),
+        );
+        let expr = Some(r#"path_changed("src/") == 2"#.to_string());
+        assert!(eval_skip_if(&expr, &env2).unwrap());
+    }
+
+    /// Without CI_CHANGE_PATHS the check fails closed — an error, never a
+    /// silent file-count fallback.
+    #[test]
+    fn eval_skip_if_path_changed_fails_closed_without_paths() {
+        let env = HashMap::new();
+        let expr = Some(r#"path_changed("Cargo.toml") > 0"#.to_string());
+        let result = eval_skip_if(&expr, &env);
+        assert!(result.is_err());
+        let msg = result.unwrap_err().to_string();
+        assert!(msg.contains("CI_CHANGE_PATHS"), "got: {msg}");
+    }
+
+    /// path_changed with no argument is an argument error, not a count.
+    #[test]
+    fn eval_skip_if_path_changed_requires_argument() {
+        let mut env = HashMap::new();
+        env.insert("CI_CHANGE_FILE_COUNT".to_string(), "3".to_string());
+        let expr = Some("path_changed() > 0".to_string());
+        let result = eval_skip_if(&expr, &env);
+        assert!(result.is_err());
+    }
+
     #[test]
     fn eval_skip_if_none_always_runs() {
         let env = HashMap::new();

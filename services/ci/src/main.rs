@@ -2120,10 +2120,13 @@ async fn prepare_run_workspace(
 /// volume so a workspace clone is a same-filesystem local copy. The bare
 /// repository on the NAS spinner is only ever read incrementally (a fetch
 /// of the delta), never re-transferred wholesale per run.
-// TODO: add periodic cleanup of _objects dirs for deleted repos
+///
 /// Clean up stale object cache directories for repos that no longer exist.
 /// Scans _objects/<repo_id>/ for dirs whose repo_id is not in the active DB.
 /// Returns the number of stale dirs removed.
+///
+/// Periodic cleanup: stale object caches for deleted repos are removed
+/// at startup and every 24h via the reconciliation loop.
 async fn cleanup_stale_object_caches(workspace_root: &std::path::Path) -> anyhow::Result<usize> {
     let objects_dir = workspace_root.join("_objects");
     if !objects_dir.is_dir() {
@@ -2184,6 +2187,17 @@ async fn refresh_object_cache(
     run_id: gitforge_common::PipelineRunId,
 ) -> anyhow::Result<()> {
     if tokio::fs::try_exists(cache).await? {
+        // A cache without its object store is corrupt regardless of what
+        // the installed git does with a fetch against it (newer git
+        // recreates the missing objects directory and the fetch succeeds).
+        // Treat it as unusable so the caller falls back to the slow path.
+        let objects = cache.join("objects");
+        if !tokio::fs::try_exists(&objects).await? {
+            anyhow::bail!(
+                "object cache is missing its object store: {}",
+                objects.display()
+            );
+        }
         let mut fetch = tokio::process::Command::new("git");
         fetch
             .arg("-C")
@@ -3078,7 +3092,7 @@ async fn run_scheduler_event_consumer(
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
             Err(_) => break,
         };
-        let (job_id, pipeline_run_id, runner_id, success, outcome) = match event {
+        let (job_id, pipeline_run_id, runner_id, _success, outcome) = match event {
             SchedulerEvent::JobAssigned {
                 job_id,
                 runner_id,
@@ -7108,9 +7122,7 @@ jobs:
     async fn test_completed_receipt_feeds_the_skip_environment() {
         let (pool, repo_id) = test_pool_with_repository("/tmp/gated-repo".to_string()).await;
         let pipeline_id = gitforge_common::PipelineId::new();
-        let definition = gated_definition(Some(
-            r#"[[ "$CI_CHANGE_INCLUDE_CODE" == "1" ]]"#.to_string(),
-        ));
+        let definition = gated_definition(Some(r#"files_changed() > 0"#.to_string()));
         let run = gated_run(&pool, repo_id, pipeline_id, &definition).await;
         let event = PipelineTriggerEvent::new(
             pipeline_id,
@@ -7134,7 +7146,7 @@ jobs:
             "success": true,
             "exit_code": 0,
             "step_results": [
-                {"exit_code": 0, "stdout": "CI_CHANGE_INCLUDE_CODE=1\n", "stderr": ""}
+                {"exit_code": 0, "stdout": "CI_CHANGE_INCLUDE_CODE=1\nCI_CHANGE_FILE_COUNT=1\n", "stderr": ""}
             ],
             "artifacts": []
         })
@@ -7182,9 +7194,7 @@ jobs:
     async fn test_skipped_jobs_get_a_durable_row() {
         let (pool, repo_id) = test_pool_with_repository("/tmp/gated-repo".to_string()).await;
         let pipeline_id = gitforge_common::PipelineId::new();
-        let definition = gated_definition(Some(
-            r#"[[ "$CI_CHANGE_INCLUDE_CODE" == "1" ]]"#.to_string(),
-        ));
+        let definition = gated_definition(Some(r#"files_changed() > 0"#.to_string()));
         let run = gated_run(&pool, repo_id, pipeline_id, &definition).await;
         let event = PipelineTriggerEvent::new(
             pipeline_id,

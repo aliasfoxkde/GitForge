@@ -777,7 +777,7 @@ impl Pool {
             // capacity; 'standard' keeps pre-lane rows dispatchable.
             "ALTER TABLE jobs ADD COLUMN lane TEXT NOT NULL DEFAULT 'standard'",
             // Durable queue-reason (#338): why the assigner last deferred
-            // this job (lane_limit, scratch_headroom, ...). NULL once the
+            // this job (lane_limit, fast_reserved_capacity, ...). NULL once the
             // job is assigned; surfaced in queue status so a queued job
             // explains its wait instead of just reading 'queued'.
             "ALTER TABLE jobs ADD COLUMN deferred_reason TEXT",

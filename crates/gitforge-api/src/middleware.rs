@@ -76,6 +76,16 @@ pub async fn auth_middleware(
         }
     };
 
+    // Cheap pre-check before the full signature-verified decode: malformed
+    // and expired tokens are the overwhelmingly common rejection in the
+    // hot path, and rejecting them here skips the JSON parse + signature
+    // verification they would otherwise pay. The fast-path can only reject;
+    // anything it lets through goes through the full decode below.
+    if let Err(e) = auth.fast_path_precheck(token) {
+        tracing::debug!(error = %e, "token fast-path rejected");
+        return auth_error_response("invalid_token", "Invalid or expired token");
+    }
+
     // Validate token
     match auth.validate_token(token) {
         Ok(mut claims) => {

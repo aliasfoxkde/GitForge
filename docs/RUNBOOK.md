@@ -60,7 +60,7 @@ JWT_SECRET=your-secret PORT=42780 ./target/release/api
 - `JWT_SECRET` - Secret for JWT token signing (required)
 - `PORT` - API listen port (default: `42780`)
 - `DATABASE_URL` - SQLite database URL (e.g. `sqlite:/data/gitforge.db?mode=rwc`)
-- `GITFORGE_CI_TRIGGER_URL` - CI trigger endpoint used by Git-server after a successful push
+- `GITFORGE_CI_TRIGGER_URL` - CI trigger endpoint used by Git-server after a successful push. Must equal the pinned loopback endpoint `http://127.0.0.1:42781/pipelines/trigger` (validated at startup; non-loopback origins are refused by design). If unset/empty, the trigger client is disabled.
 - `GITFORGE_CI_TRIGGER_TOKEN` - bearer token matching CI's `GITFORGE_TRIGGER_TOKEN`
 
 **Endpoints:**
@@ -169,6 +169,13 @@ reported `running_jobs` count and wait for the runner's own job/container
 inventory to reach zero before maintenance; the pause response alone is not
 proof that containers drained. Use `gitforge runner --resume <runner-id>` to
 restore scheduling after maintenance.
+
+**Pause enforcement limitation:** Pause is enforced scheduler-side only.
+The runner binary has no pause awareness — it continues fetching and
+executing jobs if the scheduler is unreachable. The `~/.config/gitforge/runner.paused`
+file mentioned in some docs is a host-side convention, not read by the runner.
+For maintenance that requires guaranteed job cessation, stop the runner
+service directly (`systemctl stop gitforge@runner`).
 
 The runner agent executes jobs in Docker containers.
 

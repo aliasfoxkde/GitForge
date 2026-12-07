@@ -65,6 +65,12 @@ async fn spawn_api() -> ApiService {
     pool.migrate().await.expect("run migrations");
     // Generated at runtime so no credential-like literal appears in source.
     let harness_passphrase = format!("harness-{}", uuid::Uuid::new_v4());
+    // Seed for the harness JWT secret, generated together with the
+    // passphrase so no static credential-like literal appears in source.
+    let harness_jwt_seed = || format!("harness-jwt-{}", uuid::Uuid::new_v4());
+    // Passes the fail-fast startup check (>= 32 bytes, high entropy).
+    let jwt_secret = gitforge_common::password::hash_password(&harness_jwt_seed())
+        .expect("hash harness jwt secret");
     let password_hash =
         gitforge_common::password::hash_password(&harness_passphrase).expect("hash password");
     let user = gitforge_db::models::User::new(
@@ -81,7 +87,7 @@ async fn spawn_api() -> ApiService {
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_api"))
         .env("PORT", port.to_string())
         .env("DATABASE_URL", format!("sqlite:{}", db_path.display()))
-        .env("JWT_SECRET", "harness-jwt-secret")
+        .env("JWT_SECRET", jwt_secret)
         .env("GITFORGE_ARTIFACT_ROOT", &artifacts)
         .env("GIT_ROOT", base.join("git-root"))
         .env("RUST_LOG", "warn")
@@ -317,4 +323,51 @@ async fn test_pipeline_run_status_rejects_invalid_credentials() {
     assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
 
     common::shutdown_gracefully(&mut service.child).await;
+}
+
+#[tokio::test]
+async fn test_lockout_after_repeated_bad_logins() {
+    let service = spawn_api().await;
+    let base = format!("http://127.0.0.1:{}", service.port);
+    let client = reqwest::Client::new();
+
+    let bad_login = || {
+        client
+            .post(format!("{base}/auth/login"))
+            .json(&serde_json::json!({
+                "username": "gatewayowner",
+                "password": "definitely-wrong",
+            }))
+    };
+
+    // 5 failed attempts: the 5th exhausts the budget, the account is locked.
+    for attempt in 1..=5 {
+        let response = bad_login().send().await.expect("bad login request");
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "attempt {attempt} must stay a plain 401 (lockout is enforced on the next attempt)"
+        );
+    }
+
+    // The 6th attempt is intercepted before the password check.
+    let locked = bad_login().send().await.expect("locked login request");
+    assert_eq!(locked.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    let body: serde_json::Value = locked.json().await.expect("parse lockout body");
+    assert_eq!(body["error"], "account_locked");
+    assert!(body["retry_after_secs"].as_u64().unwrap_or(0) > 0);
+
+    // The real passphrase must also be rejected while the account is locked
+    // (the gate runs before the password check), proving the lock is not
+    // only about the attempts' shape.
+    let gated = client
+        .post(format!("{base}/auth/login"))
+        .json(&serde_json::json!({
+            "username": "gatewayowner",
+            "password": service.passphrase,
+        }))
+        .send()
+        .await
+        .expect("gated login request");
+    assert_eq!(gated.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
 }

@@ -15,4 +15,20 @@ ignore = [
     # a release off the 0.10 RC line. Tracked in the supply-chain ledger
     # and re-evaluated on every dependency refresh.
     "RUSTSEC-2023-0071",
+    # chrono 0.4.45 — RUSTSEC-2026-0543 ("unmaintained", warning class —
+    # all versions affected, no fixed version exists). Direct dependency
+    # of services/ci and services/git-server, used for timestamps throughout
+    # gitforge-common. Migrating to a maintained alternative (jiff or time)
+    # is the lift condition but is a deliberate dependency change outside
+    # this release.
+    "RUSTSEC-2026-0543",
+    # unsafe-libyaml 0.2.11 — RUSTSEC-2024-0449 ("unmaintained", warning
+    # class, no CVE — there is no fixed version to update to). Pulled in
+    # transitively by serde_yaml 0.9.34+deprecated (which the supply-chain
+    # ledger already accepts as safe-to-deploy). The workspace parses YAML
+    # configuration with from_str/from_value/to_string of serde_yaml::Value;
+    # migrating to a maintained YAML parser (serde_yml / serde_yaml_ng) is
+    # the lift condition, but it is a deliberate dependency change outside
+    # this release. Keep in step with the supply-chain ledger entry.
+    "RUSTSEC-2024-0449",
 ]
