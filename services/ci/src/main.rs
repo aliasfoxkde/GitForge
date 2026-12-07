@@ -7488,4 +7488,33 @@ jobs:
 
         tokio::fs::remove_dir_all(&root).await.unwrap();
     }
+
+    /// A source that is not a repository fails the clone loudly, and no
+    /// half-seeded cache is left behind for the next attempt to trust.
+    #[tokio::test]
+    async fn mirror_clone_fails_when_the_source_is_not_a_repository() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/gitforge-ci-mirror-clone-tests")
+            .join(gitforge_common::PipelineRunId::new().to_string());
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let source = root.join("not-a-repo");
+        tokio::fs::create_dir_all(&source).await.unwrap();
+        tokio::fs::write(source.join("a.txt"), "one").await.unwrap();
+
+        let target = root.join("mirror.git");
+        let error = mirror_clone(&source, &target, "cache seed clone")
+            .await
+            .expect_err("cloning a non-repository must fail");
+        let message = error.to_string();
+        assert!(
+            message.contains("cache seed clone"),
+            "the failure names the step: {message}"
+        );
+        assert!(
+            !target.exists(),
+            "a failed clone leaves no cache directory behind"
+        );
+
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
 }

@@ -3196,3 +3196,61 @@ async fn test_review_findings_are_ordered_deterministic_and_bounded() {
     .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn test_api_runner_registration_stores_workload_labels() {
+    let pool = Pool::memory().await.unwrap();
+    pool.migrate().await.unwrap();
+
+    let user = gitforge_db::models::User::new(
+        "label-admin".to_string(),
+        "label-admin@example.com".to_string(),
+        "hash".to_string(),
+    );
+    gitforge_db::queries::UserQueries::create(&pool, &user)
+        .await
+        .unwrap();
+    gitforge_db::queries::UserQueries::set_role(&pool, user.id, "admin")
+        .await
+        .unwrap();
+
+    let server = ApiServer::with_registration_token(
+        "test-secret",
+        pool.clone(),
+        Some(std::sync::Arc::new("integration-labels".to_string())),
+    );
+    let app = server.into_router();
+
+    let body = serde_json::json!({
+        "name": "labelled-api-runner",
+        "type": "docker",
+        "capacity": 2,
+        "capabilities": [gitforge_common::HOST_STORAGE_LEASE_CAPABILITY],
+        "labels": ["gpu", "arm64"]
+    })
+    .to_string();
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/runners")
+                .header("content-type", "application/json")
+                .header("Authorization", "Bearer integration-labels")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    // The advertised labels are durable: the scheduler matches a job's
+    // `runs_on` requirements against them.
+    let runners = gitforge_db::queries::RunnerQueries::list(&pool)
+        .await
+        .unwrap();
+    let runner = runners
+        .iter()
+        .find(|runner| runner.name == "labelled-api-runner")
+        .expect("the registered runner");
+    assert_eq!(runner.labels, vec!["gpu".to_string(), "arm64".to_string()]);
+}

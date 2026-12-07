@@ -1648,3 +1648,163 @@ async fn test_commit_fault_injection_never_acks_an_uncommitted_append() {
         "a commit-aborted append must leave no durable rows, found {logs:?}"
     );
 }
+
+#[tokio::test]
+async fn test_requeue_after_infrastructure_failure_returns_the_row_to_the_queue() {
+    let pool = Pool::memory().await.unwrap();
+    pool.migrate().await.unwrap();
+
+    let user = User::new(
+        "infra-owner".to_string(),
+        "infra-owner@example.com".to_string(),
+        "hash".to_string(),
+    );
+    UserQueries::create(&pool, &user).await.unwrap();
+
+    let repo = Repository::new(
+        "infra-repo".to_string(),
+        user.id,
+        "/git/infra-repo".to_string(),
+    );
+    RepoQueries::create(&pool, &repo).await.unwrap();
+
+    let pipeline = Pipeline {
+        id: PipelineId::new(),
+        repo_id: repo.id,
+        name: "Infra".to_string(),
+        trigger_type: "push".to_string(),
+        config: serde_json::json!({}),
+        created_at: chrono::Utc::now(),
+        active: true,
+    };
+    PipelineQueries::create(&pool, &pipeline).await.unwrap();
+
+    let run = PipelineRun::new(
+        pipeline.id,
+        repo.id,
+        "alice".to_string(),
+        "abc123".to_string(),
+    );
+    PipelineRunQueries::create(&pool, &run).await.unwrap();
+
+    let job = Job::new(run.id, "build".to_string());
+    JobQueries::create(&pool, &job).await.unwrap();
+
+    let runner = Runner::new("infra-runner".to_string(), RunnerType::Docker, 1);
+    RunnerQueries::create(&pool, &runner).await.unwrap();
+
+    JobQueries::update_status(&pool, job.id, "running")
+        .await
+        .unwrap();
+    JobQueries::assign(&pool, job.id, runner.id).await.unwrap();
+
+    // The attempt ended in an infrastructure failure under this runner: the
+    // row goes back to the queue so the scheduler can place the retry on a
+    // different runner.
+    let requeued = JobQueries::requeue_after_infrastructure_failure(&pool, job.id, runner.id)
+        .await
+        .unwrap();
+    assert!(requeued, "the owning runner's row is requeued");
+
+    let found = JobQueries::get(&pool, job.id).await.unwrap().unwrap();
+    assert_eq!(found.status, "queued");
+    assert!(found.runner_id.is_none(), "the failed runner is released");
+}
+
+#[tokio::test]
+async fn test_requeue_after_infrastructure_failure_ignores_a_row_owned_by_another_runner() {
+    let pool = Pool::memory().await.unwrap();
+    pool.migrate().await.unwrap();
+
+    let user = User::new(
+        "infra-owner-2".to_string(),
+        "infra-owner-2@example.com".to_string(),
+        "hash".to_string(),
+    );
+    UserQueries::create(&pool, &user).await.unwrap();
+
+    let repo = Repository::new(
+        "infra-repo-2".to_string(),
+        user.id,
+        "/git/infra-repo-2".to_string(),
+    );
+    RepoQueries::create(&pool, &repo).await.unwrap();
+
+    let pipeline = Pipeline {
+        id: PipelineId::new(),
+        repo_id: repo.id,
+        name: "Infra".to_string(),
+        trigger_type: "push".to_string(),
+        config: serde_json::json!({}),
+        created_at: chrono::Utc::now(),
+        active: true,
+    };
+    PipelineQueries::create(&pool, &pipeline).await.unwrap();
+
+    let run = PipelineRun::new(
+        pipeline.id,
+        repo.id,
+        "alice".to_string(),
+        "abc123".to_string(),
+    );
+    PipelineRunQueries::create(&pool, &run).await.unwrap();
+
+    let job = Job::new(run.id, "build".to_string());
+    JobQueries::create(&pool, &job).await.unwrap();
+
+    let owner = Runner::new("owner-runner".to_string(), RunnerType::Docker, 1);
+    RunnerQueries::create(&pool, &owner).await.unwrap();
+    let other = Runner::new("other-runner".to_string(), RunnerType::Docker, 1);
+    RunnerQueries::create(&pool, &other).await.unwrap();
+
+    JobQueries::update_status(&pool, job.id, "running")
+        .await
+        .unwrap();
+    JobQueries::assign(&pool, job.id, owner.id).await.unwrap();
+
+    let before = JobQueries::get(&pool, job.id).await.unwrap().unwrap();
+
+    // A runner that does not own the attempt must not be able to release
+    // the row: the lease proves who held it.
+    let requeued = JobQueries::requeue_after_infrastructure_failure(&pool, job.id, other.id)
+        .await
+        .unwrap();
+    assert!(!requeued, "a foreign runner cannot requeue the row");
+
+    let found = JobQueries::get(&pool, job.id).await.unwrap().unwrap();
+    assert_eq!(found.status, before.status, "the row is left untouched");
+    assert_eq!(found.runner_id, Some(owner.id));
+}
+
+/// The acquire bound is the caller's to choose.
+///
+/// The default 10 s bound is a deliberate fail-fast guard for the
+/// scheduler's hot loops, and a caller that must not wait that long needs
+/// a stricter one; a caller that legitimately waits longer needs a looser
+/// one. This pins both directions so the bound cannot silently become a
+/// fixed constant again.
+#[tokio::test]
+async fn test_pool_acquire_timeout_is_configurable() {
+    let url = std::env::temp_dir()
+        .join(format!("gitforge-db-acquire-timeout-{}.db", uuid::Uuid::new_v4()))
+        .display()
+        .to_string();
+
+    let generous = Pool::new_with_acquire_timeout(&url, std::time::Duration::from_secs(30))
+        .await
+        .expect("a generous acquire bound must open the pool");
+    let one: i64 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(generous.pool())
+        .await
+        .expect("the pool must serve a query");
+
+    assert_eq!(one, 1);
+
+    let strict = Pool::new_with_acquire_timeout(&url, std::time::Duration::from_nanos(1)).await;
+    assert!(
+        strict.is_err(),
+        "a one-nanosecond acquire bound must fail fast instead of handing out a connection"
+    );
+
+    let _ = std::fs::remove_file(&url);
+}
