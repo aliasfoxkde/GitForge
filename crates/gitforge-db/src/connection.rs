@@ -260,6 +260,23 @@ async fn execute_tolerating_duplicate(pool: &SqlitePool, statement: &'static str
 impl Pool {
     /// Create a new connection pool from a database URL or file path
     pub async fn new(database_url: &str) -> Result<Self> {
+        Self::new_with_acquire_timeout(database_url, Duration::from_secs(10)).await
+    }
+
+    /// Create a pool with an explicit acquire timeout.
+    ///
+    /// The 10 s bound in [`Pool::new`] is a deliberate fail-fast guard for
+    /// the scheduler's hot loops (measured 2026-10-25: an hour of `pool
+    /// timed out` warnings with zero job containers). It is the right bound
+    /// for a caller that must fail fast, but it is not a property of the
+    /// database: a caller that legitimately waits longer - a test that
+    /// opens a fresh pool while a sibling test saturates the machine, or a
+    /// maintenance path that must outlast a long writer - needs the bound
+    /// to be its own choice rather than a fixed constant it cannot see.
+    pub async fn new_with_acquire_timeout(
+        database_url: &str,
+        acquire_timeout: Duration,
+    ) -> Result<Self> {
         // Handle file paths - SQLite uses file: prefix or bare paths
         let connect_url =
             if database_url.starts_with("sqlite:") || database_url.starts_with("file:") {
@@ -298,11 +315,12 @@ impl Pool {
             // connection blocks its whole loop, jobs sit `queued` with no
             // executor, and the wedge is silent until an operator restarts
             // the unit (measured 2026-10-25: ~1 h of `pool timed out`
-            // warnings with zero job containers). 10 s bounds one wait to
-            // well under the callers' own retry periods, so a starved
-            // cycle degrades to visible errors that the retry paths
-            // absorb instead of a dead scheduler.
-            .acquire_timeout(Duration::from_secs(10))
+            // warnings with zero job containers). The default 10 s bounds
+            // one wait to well under the callers' own retry periods, so a
+            // starved cycle degrades to visible errors that the retry paths
+            // absorb instead of a dead scheduler; a caller that needs a
+            // different bound passes it to `new_with_acquire_timeout`.
+            .acquire_timeout(acquire_timeout)
             .before_acquire(|conn, _meta| heal_poisoned_connection(conn))
             .connect_with(options)
             .await

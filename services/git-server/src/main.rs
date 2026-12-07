@@ -1148,6 +1148,19 @@ pub async fn graceful_shutdown_delay() {
 mod tests {
     use super::*;
     use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
+
+    /// Acquire timeout for the pools these tests open.
+    ///
+    /// The storm tests below hold a database write lock for tens of seconds
+    /// on purpose, and the workspace runs its tests with a small thread
+    /// count. A sibling test that opens a fresh pool while a storm is
+    /// running can therefore wait longer than the production 10 s bound for
+    /// a healthy database, and fail with `pool timed out while waiting for
+    /// an open connection` even though nothing is wrong with the database.
+    /// The bound is the caller's to choose, so these tests choose one that
+    /// survives the contention they themselves create.
+    const TEST_POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(60);
 
     // Tests below mutate the process-wide `GIT_ROOT` environment variable,
     // which races across parallel test threads. A dedicated mutex scopes the
@@ -1361,9 +1374,12 @@ mod tests {
     #[tokio::test]
     async fn test_enqueue_ci_event_skips_all_zero_new_hash() {
         let dir = tempfile::tempdir().expect("temporary database directory");
-        let pool = Pool::new(&dir.path().join("events.db").display().to_string())
-            .await
-            .expect("create database pool");
+        let pool = Pool::new_with_acquire_timeout(
+            &dir.path().join("events.db").display().to_string(),
+            TEST_POOL_ACQUIRE_TIMEOUT,
+        )
+        .await
+        .expect("create database pool");
         pool.migrate().await.expect("migrate database");
         let repo_id = RepoId::new();
 
@@ -1423,9 +1439,12 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);
-        let pool = gitforge_db::Pool::new(&format!("sqlite:{}?mode=rwc", path.display()))
-            .await
-            .expect("storm test pool must open");
+        let pool = gitforge_db::Pool::new_with_acquire_timeout(
+            &format!("sqlite:{}?mode=rwc", path.display()),
+            TEST_POOL_ACQUIRE_TIMEOUT,
+        )
+        .await
+        .expect("storm test pool must open");
         pool.migrate().await.expect("storm test schema must create");
         (pool, path)
     }
