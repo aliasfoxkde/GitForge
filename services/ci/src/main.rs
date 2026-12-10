@@ -3190,6 +3190,28 @@ async fn reconcile_fenced_engines(
     reconciled
 }
 
+/// Read a job's durable receipt and return the verdict it carries.
+///
+/// The receipt is the runner's own report, written by the lease-verified
+/// completion before the completion event is published, so it is the
+/// authoritative account of why the job failed. A row that carries no
+/// receipt has nothing to attribute the failure to.
+async fn receipt_verdict_for_job(
+    pool: Option<&gitforge_db::Pool>,
+    job_id: gitforge_common::JobId,
+) -> Option<(i32, String)> {
+    let pool = pool?;
+    let job = match gitforge_db::queries::JobQueries::get(pool, job_id).await {
+        Ok(Some(job)) => job,
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::warn!(%error, %job_id, "failed to read job receipt");
+            return None;
+        }
+    };
+    receipt_verdict(job.result_json.as_deref()?)
+}
+
 /// Read the exit code and error a job's durable receipt carries.
 ///
 /// The receipt is the runner's own report, written by a lease-verified
@@ -3370,6 +3392,20 @@ async fn run_scheduler_event_consumer(
             gitforge_scheduler::assigner::JobOutcome::InfrastructureFailure => {
                 if let Err(error) = engine.fail_infrastructure_job(job_id, -1).await {
                     tracing::error!(%job_id, %error, "failed to mark job infrastructure failure");
+                }
+            }
+            gitforge_scheduler::assigner::JobOutcome::Failed => {
+                // The runner's own report is the attribution. Its exit code
+                // and its error message are already durable in the job's
+                // receipt, and replacing them with a generic default hides
+                // why the job failed: a job the runner killed with 137 is
+                // a different failure from an exit code of -1, and the
+                // mirror would disagree with the row the API reads.
+                let (exit_code, error) = receipt_verdict_for_job(scheduler_db.as_ref(), job_id)
+                    .await
+                    .unwrap_or((-1, "runner reported failure".to_string()));
+                if let Err(error) = engine.fail_job(job_id, exit_code, error).await {
+                    tracing::error!(%job_id, %error, "failed to mark job failed");
                 }
             }
             _ => {
@@ -7633,6 +7669,63 @@ jobs:
     /// The failure attribution has to come from the receipt too: a job the
     /// runner failed with exit code 137 was not "lost while running", and
     /// the mirror's verdict has to agree with the durable row.
+    /// A failed job's mirror has to carry the runner's own attribution.
+    ///
+    /// The completion report is the runner's account of the failure and it
+    /// is durable before the event is published. Replacing its exit code
+    /// with a generic -1 hides a job the runner killed with 137 from a job
+    /// that exited 1, and leaves the mirror disagreeing with the row the
+    /// API reads.
+    #[tokio::test]
+    async fn test_a_completed_job_fails_with_the_runners_own_attribution() {
+        let (pool, repo_id) = test_pool_with_repository("/tmp/gated-repo".to_string()).await;
+        let pipeline_id = gitforge_common::PipelineId::new();
+        let definition = gated_definition(None);
+        let run = gated_run(&pool, repo_id, pipeline_id, &definition).await;
+        let event = PipelineTriggerEvent::new(
+            pipeline_id,
+            repo_id,
+            "abc123".to_string(),
+            TriggerType::Push,
+        );
+        let engine = CiEngine::new(event, definition.clone()).await.unwrap();
+        let planned: HashMap<String, gitforge_common::JobId> = engine
+            .planned_jobs()
+            .into_iter()
+            .map(|(id, name)| (name, id))
+            .collect();
+        persist_planned_jobs(&pool, &engine, run.id, None)
+            .await
+            .unwrap();
+
+        let job_id = planned["detect-changes"];
+        let receipt = serde_json::json!({
+            "job_id": job_id.to_string(),
+            "success": false,
+            "exit_code": 137,
+            "error": "job failed",
+            "step_results": [],
+            "artifacts": []
+        })
+        .to_string();
+        gitforge_db::queries::JobQueries::complete(&pool, job_id, "failed", &receipt)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            receipt_verdict_for_job(Some(&pool), job_id).await,
+            Some((137, "job failed".to_string())),
+            "the runner's own exit code and error are the attribution"
+        );
+
+        // A row that carries no receipt has nothing to attribute the
+        // failure to.
+        assert_eq!(
+            receipt_verdict_for_job(Some(&pool), planned["clippy"]).await,
+            None
+        );
+    }
+
     #[tokio::test]
     async fn test_fence_reconciliation_keeps_the_runner_failure_attribution() {
         let (pool, repo_id) = test_pool_with_repository("/tmp/gated-repo".to_string()).await;
