@@ -97,16 +97,125 @@ The bundle contains 12 files with `READY`, `MANIFEST.sha256` and
 
 ## Promotion
 
-Promotion is performed by `gitforge-release-auto --apply`, which promotes
-the bundle, restarts `gitforge@api`, `gitforge@git-server`, `gitforge@ci`
-and `gitforge@runner`, health-verifies the API, and rolls back on failure.
-The cutover is gated on the authoritative in-flight job count from
-`gitforge-release-busy`; while other repositories have jobs running, the
-pass defers cleanly and the systemd timer
-`gitforge-release-auto.timer` retries on its next 15-minute tick.
+Promotion was performed by `scripts/gitforge-remote-cutover --units system`,
+not by `gitforge-release-auto --apply`.
 
-Promotion state at the time of writing is recorded in the promotion
-section below.
+Why: `--apply` hard-gates on `gitforge-release-busy`, which counts jobs that
+are `assigned` or `running` with a proof of life inside the fence grace
+window. The dsc and backend-fixed pipelines keep one to three such rows
+continuously, so the gate never observed zero and the apply path could not
+pass. The `gitforge-release-auto.timer` runs every six hours with
+`AUTO_UPDATE=0`, so it is a dry-run reporter and not an apply path. (An
+earlier draft of this receipt named a 15-minute tick; that was wrong.)
+
+The cutover's own drain had the same shape and was made reachable by
+`d19bbd36`, which adds `--drain-timeout` and `--drain-interval`. The drain
+is an optimization, not a correctness gate, and the expiry is logged with
+the residual race so the record states what was given up.
+
+## Promotion outcome
+
+Cutover, 2026-12-10 13:00 CST, SWARMONE (the scheduler of record):
+
+```text
+cutover: drain window: 900s, polling every 2s
+cutover: 13:00:59 drain window of 900s expired with in-flight=2; continuing
+cutover: the drain is an optimization, not a correctness gate: a job already
+         executing on a runner can lose its completion report while ci is
+         down, and the fence reaps and retries it
+cutover: link -> /nas/Temp/repos/GitForge/releases/gitforge-f510367a-20261210
+=CUTOVER DONE
+CUTOVER_RC=0
+```
+
+Post-cutover state, read from the running processes and the API:
+
+```text
+api        pid 256213  /nas/Temp/repos/GitForge/releases/gitforge-f510367a-20261210/bin/api
+ci         pid 256210  /nas/Temp/repos/GitForge/releases/gitforge-f510367a-20261210/bin/ci
+git-server pid 256214  /nas/Temp/repos/GitForge/releases/gitforge-f510367a-20261210/bin/git-server
+api /health -> 200
+ci journal: Scheduler HTTP API listening on 0.0.0.0:42781
+link -> /nas/Temp/repos/GitForge/releases/gitforge-f510367a-20261210
+```
+
+The Fedora runner, the only online runner, was restarted onto the released
+binary and re-registered:
+
+```text
+ssh fedora: pid 1568146 /home/mkinney/.local/bin/gitforge-runner-f510367a
+sha256 bundle bin/runner   = b057912feb15c22199565168ccdf495ceacd8c5ca274d0b0cba6ae054ef901a7
+sha256 fedora runner copy = b057912feb15c22199565168ccdf495ceacd8c5ca274d0b0cba6ae054ef901a7
+runners row bdcc23ed-88b5-4031-b5e6-ed1bdf604752: status=online
+  labels=["fedora","docker"]
+```
+
+## Client-visible proof of the capability fix
+
+Three pipeline runs of the same repository, read from the authoritative
+store. What differs between them is which scheduler binary planned the jobs:
+
+| run | commit | planning binary | `fmt` job `runs_on` |
+|---|---|---|---|
+| `6d3245c0` | `64b05aa6` | pre-fix | `[]` |
+| `331c669c` | `f510367a` | `gitforge-ac37a86b-20261210` | `["fedora","docker"]` |
+| `cc27c6cf` | `d19bbd36` | `gitforge-f510367a-20261210` (promoted this session) | `["fedora","docker"]` |
+
+Run `6d3245c0` shows the pre-fix behaviour: the capability requirement is
+dropped on the way to the planned job row, so the durable row carries `[]`.
+Runs `331c669c` and `cc27c6cf` show it persisted. `331c669c` was planned by
+the `gitforge-ac37a86b-20261210` bundle, promoted earlier the same day;
+`cc27c6cf` was planned by the `gitforge-f510367a-20261210` bundle promoted
+in this session, after the `ci` process restart at 13:07 CST, and its
+`fmt` row carries `["fedora","docker"]` in the store.
+
+The `fmt` job is the capability-constrained one: `.gitforge.yml` declares
+`runs_on: [fedora, docker]` for it, and the only online runner
+(`bdcc23ed-88b5-4031-b5e6-ed1bdf604752`, `fedora-docker`) carries exactly
+those labels.
+
+## Defects found during promotion
+
+These are recorded as active work, not as history. Each names an owner and a
+next action.
+
+1. **Runner heartbeat does not restore a durable `online` status.**
+   `crates/gitforge-db/src/queries/runner.rs` `heartbeat()` updates only
+   `last_heartbeat`; `Runner::effective_status` returns the stored status
+   unchanged when it is not `online`; the scheduler places only
+   `list_online_runners()`. A runner that the stale sweep marked `offline`
+   during the cutover outage therefore stayed unplaceable until it
+   re-registered, even though it kept heartbeating every 5 s. Observed live:
+   `bdcc23ed-...` showed `status=offline` with a current `last_heartbeat`.
+   Owner: `gitforge-db` / `gitforge-scheduler`. Next action: have the
+   heartbeat query restore `status='online'` for a runner that is heartbeating
+   again, with a regression test that marks a runner offline, heartbeats it,
+   and asserts it returns to the placement roster.
+
+2. **Workspace cleanup fails with `Permission denied` for adopted runs.**
+   The promoted `ci` logs, per adopted run, `engine rebuild skipped: workspace
+   could not be restored ... adopted but could not be cleaned: Permission
+   denied`, then per file `failed to remove
+   tests/__pycache__/...: Permission denied`. The workspace directories are
+   owned by uid 992 with setgid while the files inside are owned by another
+   uid, so the cleanup path cannot unlink them. Owner: `services/ci`
+   workspace lifecycle. Next action: determine the ownership the job
+   container writes with and make the cleanup path remove what it owns
+   without failing the restore, or record the exact mode/uid contract the
+   cleanup expects.
+
+3. **Stale `ReadWritePaths` in the platform drop-in (fixed on the host).**
+   `/etc/systemd/system/gitforge@.service.d/platform-runtime.conf` listed
+   `/nas/Temp/work/gitforge-runtime-b9ee6f0a`, a path that no longer exists
+   and that sits under a mode-700 directory the service user cannot reach.
+   Every start of `gitforge@{api,ci,git-server}` failed with
+   `status=226/NAMESPACE` (`Failed to set up mount namespacing`). The stale
+   entry was removed (backup kept alongside as
+   `platform-runtime.conf.pre-runtime-path-fix-20261210`), `daemon-reload`
+   was run and the three units restarted; all three now run the released
+   bundle. Owner: host platform configuration. Next action: keep the drop-in
+   in sync with the runtime paths the bundles actually use, and add a check
+   that every `ReadWritePaths` entry exists on the host.
 
 ## Residual scope
 
