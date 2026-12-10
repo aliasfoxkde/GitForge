@@ -1590,37 +1590,47 @@ async fn test_commit_fault_injection_never_acks_an_uncommitted_append() {
         .unwrap();
 
     // Inject the fault on the pool's writer connection: every COMMIT aborts.
-    // The append path pulls its connection from the pool, so arming the
-    // hook on a freshly acquired-and-dropped connection poisons the pool's
-    // stored connection for the append below.
-    // A `Pool::memory()` can hold more than one underlying SQLite database
-    // (one per pooled connection, since `:memory:` is per-handle), so the
-    // fault must be armed on EVERY connection the pool owns — otherwise the
-    // append may land on an unarmed handle and the test passes by luck.
-    let mut armed = 0usize;
-    loop {
+    // The append path pulls its connection from the pool, so the hook has to
+    // be armed on the handle that handle actually uses.
+    //
+    // Arming one connection at a time is not enough: an acquire that is
+    // released immediately returns the SAME idle handle on the next
+    // acquire, so a sequential arming loop re-arms one handle and reports
+    // success while the pool's other handles stay unarmed. The append can
+    // then land on an unarmed handle, the COMMIT succeeds, and the test
+    // fails as vacuous (observed 2026-12-10 in CI).
+    //
+    // The fix is to hold every connection the pool owns at once: the pool
+    // opens additional handles on demand up to its configured maximum, so
+    // holding them forces the pool to grow to that maximum and every handle
+    // is armed before the append runs.
+    let max_pooled_connections = pool.pool().options().get_max_connections();
+    let mut armed_connections = Vec::new();
+    for _ in 0..max_pooled_connections {
         match pool.pool().acquire().await {
-            Ok(mut raw) => {
-                if let Ok(mut locked) = raw.lock_handle().await {
-                    locked.set_commit_hook(move || {
-                        FAULT_ARMED.fetch_add(1, Ordering::SeqCst);
-                        // sqlx's contract: `false` turns the COMMIT into a ROLLBACK.
-                        false
-                    });
-                    armed += 1;
-                }
-                // Drop `raw` back into the pool; the hook persists on the
-                // handle (only Drop of the whole connection clears it).
-            }
+            Ok(raw) => armed_connections.push(raw),
             Err(_) => break,
         }
-        // Pool connections are finite; an upper bound comfortably above the
-        // pool's configured max (5) stops the loop before it can block.
-        if armed >= 8 {
-            break;
+    }
+    assert!(
+        !armed_connections.is_empty(),
+        "no pooled connection could be armed"
+    );
+    let mut armed = 0usize;
+    for raw in &mut armed_connections {
+        if let Ok(mut locked) = raw.lock_handle().await {
+            locked.set_commit_hook(move || {
+                FAULT_ARMED.fetch_add(1, Ordering::SeqCst);
+                // sqlx's contract: `false` turns the COMMIT into a ROLLBACK.
+                false
+            });
+            armed += 1;
         }
     }
     assert!(armed > 0, "no pooled connection could be armed");
+    // Release the armed handles back into the pool with their hooks intact,
+    // so the append below draws a poisoned connection.
+    drop(armed_connections);
 
     // The append must surface the aborted COMMIT as an error. The retry
     // wrapper treats "failed to commit" as non-retryable by design: an
