@@ -3444,7 +3444,12 @@ fn execution_plan(
         // it), so carrying it verbatim here is safe: `None` for every job
         // of a flag-off deployment.
         fault: definition.fault,
-        runs_on: Vec::new(),
+        // The capability requirement is part of the job's contract: a job
+        // that declares `runs_on` may only be dispatched to a runner whose
+        // advertised labels cover every requirement. Carrying an empty list
+        // here made every job match every runner, so the scheduler's
+        // capability gate was never applied in production (2026-12-10).
+        runs_on: definition.runs_on.clone(),
     }
 }
 
@@ -4065,6 +4070,40 @@ mod tests {
             plan.env.get("CARGO_TARGET_DIR"),
             Some(&"/cargo-target".to_string())
         );
+    }
+
+    #[test]
+    fn execution_plan_carries_runner_capability_requirements() {
+        // The scheduler can only apply the capability gate when the job's
+        // `runs_on` requirement reaches it. An empty list here means every
+        // runner satisfies every job.
+        let mut definition = JobDefinition {
+            name: "fmt".to_string(),
+            image: "dsc-ci-rust:18".to_string(),
+            needs: vec![],
+            env: HashMap::new(),
+            steps: vec![StepDefinition {
+                name: "run".to_string(),
+                run: "cargo fmt --all -- --check".to_string(),
+                env: None,
+                working_directory: None,
+                condition: None,
+            }],
+            timeout: None,
+            retry: None,
+            skip_if: None,
+            volumes: vec![],
+            cache: None,
+            lane: Default::default(),
+            fault: None,
+            runs_on: vec!["fedora".to_string(), "docker".to_string()],
+        };
+
+        let plan = execution_plan(&definition, None);
+        assert_eq!(plan.runs_on, vec!["fedora".to_string(), "docker".to_string()]);
+
+        definition.runs_on.clear();
+        assert!(execution_plan(&definition, None).runs_on.is_empty());
     }
 
     #[test]
