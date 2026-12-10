@@ -95,11 +95,13 @@ die() { printf 'cutover: %s\n' "$1" >&2; exit 1; }
 [[ -n "$db_path" ]] || die "--db is required"
 [[ -n "$bundle_dir" ]] || die "--bundle is required"
 [[ -n "$link_path" ]] || die "--link is required"
-[[ "$drain_interval_secs" =~ ^[0-9]+$ ]] && [[ "$drain_interval_secs" -ge 1 ]] \
-    || die "--drain-interval must be a positive integer of seconds: '$drain_interval_secs'"
+if ! [[ "$drain_interval_secs" =~ ^[0-9]+$ ]] || ! [[ "$drain_interval_secs" -ge 1 ]]; then
+    die "--drain-interval must be a positive integer of seconds: '$drain_interval_secs'"
+fi
 if [[ -n "$drain_timeout_secs" ]]; then
-    [[ "$drain_timeout_secs" =~ ^[0-9]+$ ]] && [[ "$drain_timeout_secs" -ge 1 ]] \
-        || die "--drain-timeout must be a positive integer of seconds: '$drain_timeout_secs'"
+    if ! [[ "$drain_timeout_secs" =~ ^[0-9]+$ ]] || ! [[ "$drain_timeout_secs" -ge 1 ]]; then
+        die "--drain-timeout must be a positive integer of seconds: '$drain_timeout_secs'"
+    fi
 fi
 
 case "$units_profile" in
