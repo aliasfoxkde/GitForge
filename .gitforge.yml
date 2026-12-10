@@ -140,6 +140,13 @@ jobs:
   - name: fmt
     image: dsc-ci-rust:18
     needs: [lint]
+    # Capability matching, exercised on the canonical pipeline: this job is
+    # only schedulable on a runner whose advertised labels cover both
+    # requirements. The runner agent reports GITFORGE_RUNNER_LABELS
+    # ("fedora,docker" on the Fedora host), and the scheduler defers a job
+    # whose requirements are unmet instead of assigning it to a runner that
+    # cannot satisfy them.
+    runs_on: [fedora, docker]
 
     steps:
       - name: Check formatting
