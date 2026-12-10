@@ -4100,7 +4100,10 @@ mod tests {
         };
 
         let plan = execution_plan(&definition, None);
-        assert_eq!(plan.runs_on, vec!["fedora".to_string(), "docker".to_string()]);
+        assert_eq!(
+            plan.runs_on,
+            vec!["fedora".to_string(), "docker".to_string()]
+        );
 
         definition.runs_on.clear();
         assert!(execution_plan(&definition, None).runs_on.is_empty());
