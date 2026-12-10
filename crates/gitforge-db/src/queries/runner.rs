@@ -170,11 +170,11 @@ impl RunnerQueries {
                      status = CASE WHEN status = 'offline' THEN 'online' ELSE status END \
                  WHERE id = ?",
             )
-                .bind(Utc::now().to_rfc3339())
-                .bind(id.to_string())
-                .execute(pool.pool())
-                .await
-                .map_err(|e| Error::database(format!("failed to update heartbeat: {e}")))
+            .bind(Utc::now().to_rfc3339())
+            .bind(id.to_string())
+            .execute(pool.pool())
+            .await
+            .map_err(|e| Error::database(format!("failed to update heartbeat: {e}")))
         })
         .await?;
         Ok(())

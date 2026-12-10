@@ -4250,10 +4250,7 @@ mod tests {
 
     #[test]
     fn adopt_clean_succeeds_when_the_leftovers_are_removed() {
-        assert_eq!(
-            classify_adopt_clean(true, ""),
-            AdoptClean::Complete
-        );
+        assert_eq!(classify_adopt_clean(true, ""), AdoptClean::Complete);
     }
 
     #[test]
