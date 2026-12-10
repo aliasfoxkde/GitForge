@@ -3521,13 +3521,7 @@ async fn persist_planned_jobs(
         let definition = engine
             .job_definition(*job_id)
             .ok_or_else(|| anyhow::anyhow!("missing definition for planned job {name}"))?;
-        let plan = execution_plan(&definition, workspace_path);
-        let mut db_job = gitforge_db::models::Job::new(run_id, name.clone());
-        db_job.id = *job_id;
-        db_job.commands = plan.commands;
-        db_job.image = plan.image;
-        db_job.working_dir = plan.working_dir;
-        db_job.timeout_secs = plan.timeout_secs;
+        let db_job = planned_job_row(&definition, run_id, name.clone(), *job_id, workspace_path);
         // Durable-write discipline (F21/F23): losing one row to a transient
         // busy aborts the whole loop and strands a half-planned run (the
         // caller fails it), so each row fights contention instead.
@@ -3547,6 +3541,31 @@ async fn persist_planned_jobs(
     }
     tracing::info!(run = %run_id, planned = planned.len(), "persisted planned job rows");
     Ok(planned.len())
+}
+
+/// Build the durable `pending` row for one planned job.
+///
+/// The row carries the whole execution definition, including the job's
+/// capability requirement: the scheduler's row-level recovery
+/// (`load_pending_jobs`) rebuilds a job's definition from the durable row,
+/// so a row written without `runs_on` would dispatch on a runner that
+/// cannot satisfy the requirement after a control-plane restart (2026-12-10).
+fn planned_job_row(
+    definition: &JobDefinition,
+    run_id: gitforge_common::PipelineRunId,
+    name: String,
+    job_id: gitforge_common::JobId,
+    workspace_path: Option<&str>,
+) -> gitforge_db::models::Job {
+    let plan = execution_plan(definition, workspace_path);
+    let mut db_job = gitforge_db::models::Job::new(run_id, name);
+    db_job.id = job_id;
+    db_job.commands = plan.commands;
+    db_job.image = plan.image;
+    db_job.working_dir = plan.working_dir;
+    db_job.timeout_secs = plan.timeout_secs;
+    db_job.runs_on = plan.runs_on.clone();
+    db_job
 }
 
 /// Rebuild live engines for runs a previous process left behind.
@@ -4107,6 +4126,49 @@ mod tests {
 
         definition.runs_on.clear();
         assert!(execution_plan(&definition, None).runs_on.is_empty());
+    }
+
+    #[test]
+    fn planned_job_row_carries_runner_capability_requirements() {
+        // The planned row is written before any job is enqueued, and the
+        // scheduler's row-level recovery rebuilds a job's definition from
+        // it. A row without `runs_on` would therefore dispatch on any
+        // runner after a control-plane restart, bypassing the capability
+        // gate the enqueue path enforces.
+        let definition = JobDefinition {
+            name: "fmt".to_string(),
+            image: "dsc-ci-rust:18".to_string(),
+            needs: vec![],
+            env: HashMap::new(),
+            steps: vec![StepDefinition {
+                name: "run".to_string(),
+                run: "cargo fmt --all -- --check".to_string(),
+                env: None,
+                working_directory: None,
+                condition: None,
+            }],
+            timeout: None,
+            retry: None,
+            skip_if: None,
+            volumes: vec![],
+            cache: None,
+            lane: Default::default(),
+            fault: None,
+            runs_on: vec!["fedora".to_string(), "docker".to_string()],
+        };
+
+        let run_id = gitforge_common::PipelineRunId::new();
+        let job_id = gitforge_common::JobId::new();
+        let row = planned_job_row(&definition, run_id, "fmt".to_string(), job_id, None);
+        assert_eq!(
+            row.runs_on,
+            vec!["fedora".to_string(), "docker".to_string()]
+        );
+
+        let mut unrestricted = definition;
+        unrestricted.runs_on.clear();
+        let row = planned_job_row(&unrestricted, run_id, "fmt".to_string(), job_id, None);
+        assert!(row.runs_on.is_empty());
     }
 
     #[test]
