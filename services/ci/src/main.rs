@@ -7701,7 +7701,7 @@ jobs:
         assert_eq!(job.status(), gitforge_common::JobStatus::Failed);
         assert_eq!(job.exit_code(), Some(137), "the runner's exit code is kept");
         assert_eq!(
-            job.error_message().as_deref(),
+            job.error_message(),
             Some("job failed"),
             "the runner's own error is kept"
         );
