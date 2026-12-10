@@ -34,13 +34,38 @@ ln -sfn "$tmp/bundle" "$tmp/link"
 make_store() {
     local db="$1" status="$2"
     find "$db" -maxdepth 0 -type f -delete 2>/dev/null
-    sqlite3 "$db" "
-        CREATE TABLE jobs (id TEXT, status TEXT, runner_id TEXT, heartbeat_at TEXT, started_at TEXT);
-        CREATE TABLE runners (id TEXT, last_heartbeat TEXT);
-        INSERT INTO runners VALUES ('runner-1', datetime('now'));
-        INSERT INTO jobs VALUES ('job-1', '$status', 'runner-1', datetime('now'), datetime('now'));
-    "
+    # The fixture is written with the python3 standard library, not the
+    # sqlite3 CLI: the CI image ships no sqlite3 CLI, so a CLI-dependent
+    # selftest cannot run there.
+    python3 - "$db" "$status" <<'PY'
+import sqlite3
+import sys
+
+db_path, status = sys.argv[1], sys.argv[2]
+connection = sqlite3.connect(db_path)
+connection.executescript(
+    "CREATE TABLE jobs (id TEXT, status TEXT, runner_id TEXT, heartbeat_at TEXT, started_at TEXT);"
+    "CREATE TABLE runners (id TEXT, last_heartbeat TEXT);"
+    "INSERT INTO runners VALUES ('runner-1', datetime('now'));"
+)
+connection.execute(
+    "INSERT INTO jobs VALUES ('job-1', ?, 'runner-1', datetime('now'), datetime('now'))",
+    (status,),
+)
+connection.commit()
+connection.close()
+PY
 }
+
+# A sqlite3 CLI that cannot be used, so the busy gate reads the fixture
+# through its python3 fallback exactly as it does in the CI image. The stub
+# keeps that path deterministic wherever this selftest runs.
+cat >"$tmp/bin/sqlite3" <<'STUB'
+#!/usr/bin/env bash
+printf 'sqlite3: command unavailable in this environment\n' >&2
+exit 127
+STUB
+chmod +x "$tmp/bin/sqlite3"
 
 cat >"$tmp/bin/systemctl" <<'STUB'
 #!/usr/bin/env bash
