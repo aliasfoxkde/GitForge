@@ -153,8 +153,23 @@ impl RunnerQueries {
         // Durable-write discipline (F21/F23): a heartbeat lost to a transient
         // busy is how a healthy runner gets fenced by the stale sweep while
         // its job is mid-flight (runner_lost, 2026-09-29 incident ledger).
+        //
+        // A heartbeat is also proof of life, and the stale sweep only ever
+        // sets `offline`: it marks a runner whose heartbeat went quiet. A
+        // runner that heartbeats again must come back as `online`, because
+        // placement reads the durable status (`effective_status` returns the
+        // stored status unchanged when it is not `online`). Without the
+        // restore, a runner that went quiet for one sweep window stayed
+        // unplaceable for the rest of the process's life, however loudly it
+        // kept heartbeating (observed 2026-12-10: `fedora-docker` showed
+        // `offline` with a current `last_heartbeat` and took no work).
         persist_with_retry(|| async {
-            sqlx::query("UPDATE runners SET last_heartbeat = ? WHERE id = ?")
+            sqlx::query(
+                "UPDATE runners \
+                 SET last_heartbeat = ?, \
+                     status = CASE WHEN status = 'offline' THEN 'online' ELSE status END \
+                 WHERE id = ?",
+            )
                 .bind(Utc::now().to_rfc3339())
                 .bind(id.to_string())
                 .execute(pool.pool())

@@ -95,6 +95,47 @@ async fn test_database_runner_operations() {
 }
 
 #[tokio::test]
+async fn test_runner_heartbeat_restores_an_offline_runner_to_online() {
+    let pool = Pool::memory().await.unwrap();
+    pool.migrate().await.unwrap();
+
+    let runner = Runner::new("heartbeat-runner".to_string(), RunnerType::Docker, 1);
+    RunnerQueries::create(&pool, &runner).await.unwrap();
+
+    // The stale sweep marks a runner whose heartbeat went quiet as offline.
+    RunnerQueries::update_status(&pool, runner.id, "offline")
+        .await
+        .unwrap();
+
+    // A heartbeat is proof of life. The durable status has to come back
+    // with it: placement reads the stored status, so a runner left offline
+    // is never offered work again, however loudly it keeps heartbeating.
+    RunnerQueries::heartbeat(&pool, runner.id).await.unwrap();
+
+    let found = RunnerQueries::get(&pool, runner.id).await.unwrap().unwrap();
+    assert_eq!(found.status, "online");
+}
+
+#[tokio::test]
+async fn test_runner_heartbeat_leaves_a_retired_runner_retired() {
+    let pool = Pool::memory().await.unwrap();
+    pool.migrate().await.unwrap();
+
+    let runner = Runner::new("retired-runner".to_string(), RunnerType::Docker, 1);
+    RunnerQueries::create(&pool, &runner).await.unwrap();
+
+    RunnerQueries::update_status(&pool, runner.id, "retired")
+        .await
+        .unwrap();
+    RunnerQueries::heartbeat(&pool, runner.id).await.unwrap();
+
+    // Only the stale sweep's `offline` is restored; a retired runner stays
+    // retired.
+    let found = RunnerQueries::get(&pool, runner.id).await.unwrap().unwrap();
+    assert_eq!(found.status, "retired");
+}
+
+#[tokio::test]
 async fn test_database_pipeline_with_dependencies() {
     let pool = Pool::memory().await.unwrap();
     pool.migrate().await.unwrap();
