@@ -2026,13 +2026,34 @@ async fn prepare_run_workspace(
         let mut clean = tokio::process::Command::new("git");
         clean.arg("-C").arg(&workspace).args(["clean", "-fdx"]);
         let clean = run_git_output(clean, "adopt clean", workspace_prep_timeout()).await?;
-        if !clean.status.success() {
-            return Err(anyhow::anyhow!(
-                "workspace for run {run_id} adopted but could not be cleaned: {}",
-                String::from_utf8_lossy(&clean.stderr).trim()
-            ));
+        let clean_stderr = String::from_utf8_lossy(&clean.stderr).trim().to_string();
+        match classify_adopt_clean(clean.status.success(), &clean_stderr) {
+            AdoptClean::Complete => {
+                tracing::info!(run = %run_id, commit = %commit_hash, "adopted existing run workspace");
+            }
+            // Leftovers the ci cannot remove belong to the runner's uid on the
+            // shared workspace volume: the runner's own cleanup chowns the
+            // tree to its uid, and the ci runs as a different account, so
+            // files it may not unlink stay in place. The tracked tree is
+            // already forced to the run's commit above, so the leftovers are
+            // inert artifacts. Failing the whole rebuild over them loses the
+            // run - the engine never registers and the run is graded failed
+            // with a complete workspace sitting right there (the 2026-09-25
+            // incident). Report them and continue.
+            AdoptClean::Incomplete(leftovers) => {
+                tracing::warn!(
+                    run = %run_id,
+                    commit = %commit_hash,
+                    leftovers = %leftovers,
+                    "workspace adopted; leftovers that could not be removed stay in place"
+                );
+            }
+            AdoptClean::Fatal(stderr) => {
+                return Err(anyhow::anyhow!(
+                    "workspace for run {run_id} adopted but could not be cleaned: {stderr}"
+                ));
+            }
         }
-        tracing::info!(run = %run_id, commit = %commit_hash, "adopted existing run workspace");
         return Ok(workspace.to_string_lossy().into_owned());
     }
 
@@ -2359,6 +2380,34 @@ fn parse_workspace_prep_timeout(value: Option<String>) -> Duration {
 /// `output()` future is dropped, and without the kill flag the child would
 /// outlive its future and keep cloning — the exact unbounded state this
 /// helper exists to prevent.
+/// How the adopt-path workspace clean ended.
+///
+/// `git clean -fdx` reports two very different failures. A hard error
+/// (`fatal:`) means the tree could not be cleaned at all and the rebuild
+/// must not proceed. A removal failure (`warning: failed to remove ...:
+/// Permission denied`) means only that some leftovers belong to an account
+/// this process may not touch; the tracked tree is already at the run's
+/// commit and the leftovers are inert artifacts.
+#[derive(Debug, PartialEq, Eq)]
+enum AdoptClean {
+    /// Every leftover was removed.
+    Complete,
+    /// Some leftovers could not be removed and stay in place.
+    Incomplete(String),
+    /// The clean failed outright.
+    Fatal(String),
+}
+
+fn classify_adopt_clean(success: bool, stderr: &str) -> AdoptClean {
+    if success {
+        return AdoptClean::Complete;
+    }
+    if stderr.contains("fatal:") {
+        return AdoptClean::Fatal(stderr.to_string());
+    }
+    AdoptClean::Incomplete(stderr.to_string())
+}
+
 async fn run_git_output(
     mut command: tokio::process::Command,
     step: &str,
@@ -4197,6 +4246,35 @@ mod tests {
             _ => None,
         });
         assert_eq!(token.as_deref(), Some("compatibility"));
+    }
+
+    #[test]
+    fn adopt_clean_succeeds_when_the_leftovers_are_removed() {
+        assert_eq!(
+            classify_adopt_clean(true, ""),
+            AdoptClean::Complete
+        );
+    }
+
+    #[test]
+    fn adopt_clean_keeps_leftovers_it_may_not_remove() {
+        // The runner owns the workspace tree on the shared volume; the ci
+        // runs as another account and cannot unlink inside it. The run has
+        // to continue: the tracked tree is already at the run's commit.
+        let stderr = "warning: failed to remove target/debug/.cargo-build-lock: Permission denied";
+        assert_eq!(
+            classify_adopt_clean(false, stderr),
+            AdoptClean::Incomplete(stderr.to_string())
+        );
+    }
+
+    #[test]
+    fn adopt_clean_stays_fatal_on_a_hard_git_error() {
+        let stderr = "fatal: not a git repository: '/workspace'";
+        assert_eq!(
+            classify_adopt_clean(false, stderr),
+            AdoptClean::Fatal(stderr.to_string())
+        );
     }
 
     #[test]
