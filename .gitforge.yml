@@ -119,6 +119,15 @@ jobs:
         # not enumerate at all - so this selftest pins the instance-aware
         # detection against a stubbed systemctl.
         run: bash tests/remote-cutover-unit-detection-selftest.sh
+      - name: Cutover drain-window selftest
+        # The drain gate waits for zero in-flight jobs before the release
+        # flips. A fleet whose queues never fall silent has no idle window
+        # at any poll granularity, and the unbounded drain turns the
+        # cutover into an unreachable state: a verified bundle that never
+        # lands. The window makes that state reachable, and the expiry has
+        # to stay in the log - the drain is an optimization, not a
+        # correctness gate, and the residual race has to be on the record.
+        run: bash tests/remote-cutover-drain-window-selftest.sh
       - name: Release restart-plan selftest (masked units excluded)
         # The release channel restarts a hardcoded unit list. A unit
         # masked on this host is a retired component - restarting it made
