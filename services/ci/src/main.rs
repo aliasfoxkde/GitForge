@@ -614,6 +614,7 @@ async fn main() -> anyhow::Result<()> {
     let watchdog_db = scheduler_db.clone();
     let watchdog_registry = pipeline_registry.clone();
     let watchdog_workspaces = run_workspace_paths.clone();
+    let watchdog_scheduler = scheduler_arc.clone();
     let watchdog_shutdown = shutdown.clone();
     let _timeout_handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(JOB_TIMEOUT_SWEEP_SECS));
@@ -707,7 +708,13 @@ async fn main() -> anyhow::Result<()> {
                     // terminal; converge those engines the same way the
                     // timeout mirror above does, then let the finalizer
                     // settle any run this completes.
-                    reconcile_fenced_engines(&watchdog_registry, &watchdog_db).await;
+                    reconcile_fenced_engines(
+                        &watchdog_registry,
+                        &watchdog_db,
+                        &watchdog_scheduler,
+                        &watchdog_workspaces,
+                    )
+                    .await;
                 }
                 () = tokio::time::sleep(Duration::from_secs(1)) => {
                     if watchdog_shutdown.load(Ordering::SeqCst) {
@@ -3077,6 +3084,10 @@ async fn handle_push_event(
 async fn reconcile_fenced_engines(
     registry: &tokio::sync::RwLock<PipelineRegistry>,
     db: &Option<gitforge_db::Pool>,
+    scheduler: &Arc<Scheduler>,
+    run_workspace_paths: &Arc<
+        std::sync::Mutex<HashMap<gitforge_common::PipelineRunId, Option<String>>>,
+    >,
 ) -> usize {
     let Some(pool) = db.as_ref() else {
         return 0;
@@ -3086,10 +3097,14 @@ async fn reconcile_fenced_engines(
     for engine in engines.values() {
         let state = engine.state().await;
         let mut statuses: HashMap<gitforge_common::JobId, String> = HashMap::new();
+        let mut receipts: HashMap<gitforge_common::JobId, String> = HashMap::new();
         for job_id in state.jobs.keys() {
             match gitforge_db::queries::JobQueries::get(pool, *job_id).await {
                 Ok(Some(job)) => {
                     statuses.insert(*job_id, job.status);
+                    if let Some(result_json) = job.result_json {
+                        receipts.insert(*job_id, result_json);
+                    }
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -3097,13 +3112,26 @@ async fn reconcile_fenced_engines(
                 }
             }
         }
+        let mut succeeded: Vec<gitforge_common::JobId> = Vec::new();
         for (job_id, action) in fence_actions(&state, &statuses) {
+            // The durable receipt is the runner's own report. A row the
+            // scheduler fenced itself carries no exit code, so the fence's
+            // own attribution stands for it; a row written by a
+            // lease-verified completion carries the runner's real exit
+            // code and error, and the mirror has to agree with the durable
+            // truth rather than blame a runner that reported correctly.
+            let verdict = receipts
+                .get(&job_id)
+                .and_then(|receipt| receipt_verdict(receipt));
             let result = match action {
-                FenceAction::Fail => {
-                    engine
-                        .fail_job(job_id, 137, "runner lost while job was running".to_string())
-                        .await
-                }
+                FenceAction::Fail => match verdict {
+                    Some((exit_code, error)) => engine.fail_job(job_id, exit_code, error).await,
+                    None => {
+                        engine
+                            .fail_job(job_id, 137, "runner lost while job was running".to_string())
+                            .await
+                    }
+                },
                 FenceAction::Timeout => engine.timeout_job(job_id).await,
                 FenceAction::Cancel => engine.cancel_job(job_id).await,
                 // The durable row is only written by a lease-verified
@@ -3115,6 +3143,9 @@ async fn reconcile_fenced_engines(
             match result {
                 Ok(()) => {
                     reconciled += 1;
+                    if action == FenceAction::Succeed {
+                        succeeded.push(job_id);
+                    }
                     tracing::warn!(%job_id, "engine job reconciled after scheduler fence");
                 }
                 Err(error) => {
@@ -3122,8 +3153,58 @@ async fn reconcile_fenced_engines(
                 }
             }
         }
+        if succeeded.is_empty() {
+            continue;
+        }
+        // The receipt's `CI_CHANGE_*` variables are the only source the
+        // `skip_if` expressions are evaluated against downstream, and the
+        // durable row already carries them. The completion path merges
+        // them before releasing the tail; a job recovered through the
+        // fence has to do the same, or every gated downstream job is
+        // pruned by an expression that saw an unset variable.
+        for job_id in &succeeded {
+            merge_completed_job_env(engine, db.as_ref(), *job_id).await;
+        }
+        if let Err(error) = engine.queue_ready_jobs().await {
+            tracing::warn!(%error, "fence reconciliation could not queue downstream jobs");
+        }
+        persist_skipped_job_rows(db.as_ref(), engine).await;
+        // The released tail needs a durable row and a dispatch, not just a
+        // mirror state, or the run stays short of the jobs it owes.
+        let state = engine.state().await;
+        let workspace_path = run_workspace_paths
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&state.run_id)
+            .cloned()
+            .flatten();
+        enqueue_ready_jobs(
+            scheduler,
+            engine,
+            state.run_id,
+            state.repo_id,
+            workspace_path,
+        )
+        .await;
     }
     reconciled
+}
+
+/// Read the exit code and error a job's durable receipt carries.
+///
+/// The receipt is the runner's own report, written by a lease-verified
+/// completion before the completion event is published. A row the
+/// scheduler fenced itself carries no exit code, so this returns `None`
+/// for it and the fence's own attribution stands.
+fn receipt_verdict(result_json: &str) -> Option<(i32, String)> {
+    let value: serde_json::Value = serde_json::from_str(result_json).ok()?;
+    let exit_code = value.get("exit_code").and_then(serde_json::Value::as_i64)? as i32;
+    let error = value
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("runner reported failure")
+        .to_string();
+    Some((exit_code, error))
 }
 
 /// Merge the `CI_CHANGE_*` variables a completed job published into the
@@ -3253,19 +3334,26 @@ async fn run_scheduler_event_consumer(
             );
             continue;
         };
+        // The dispatch replay moves the mirror to `Running`, where the
+        // outcome transition is legal. A failure here must not drop the
+        // runner's report: the durable row already carries the outcome and
+        // the mirror has to converge on it, so the replay error is
+        // reported and the outcome is applied regardless. The recovery
+        // paths (the fence reconciliation and the periodic redrive)
+        // converge a mirror the replay could not move.
         if let Err(error) = engine.assign_job(job_id, runner_id).await {
-            tracing::error!(%job_id, %error, "failed to mark completed job assigned");
-            continue;
+            tracing::warn!(%job_id, %error, "failed to mark completed job assigned");
         }
         if let Err(error) = engine.start_job(job_id).await {
-            tracing::error!(%job_id, %error, "failed to mark completed job running");
-            continue;
+            tracing::warn!(%job_id, %error, "failed to mark completed job running");
         }
         match outcome {
             gitforge_scheduler::assigner::JobOutcome::Succeeded => {
                 if let Err(error) = engine.succeed_job(job_id, 0).await {
+                    // The outcome is already durable. A mirror that refuses
+                    // the transition must not cost the run its receipt merge
+                    // and its downstream release.
                     tracing::error!(%job_id, %error, "failed to mark job succeeded");
-                    continue;
                 }
                 // The job's receipt is the only source of the CI_CHANGE_* vars
                 // that `skip_if` conditions are evaluated against. Merging them
@@ -7434,6 +7522,189 @@ jobs:
             .unwrap();
         let queued = engine.queue_ready_jobs().await.unwrap();
         assert_eq!(queued, vec![planned["clippy"]]);
+    }
+
+    /// The fence path is the recovery for a completion the engine never
+    /// saw. It has to converge from the durable receipt — the runner's own
+    /// report — and not from the fence's generic attribution: a receipt
+    /// that carries the classification is the only source the `skip_if`
+    /// expressions are evaluated against, and a receipt that carries the
+    /// exit code is the only source a failure's own numbers come from.
+    #[tokio::test]
+    async fn test_fence_reconciliation_converges_from_the_runner_receipt() {
+        let (pool, repo_id) = test_pool_with_repository("/tmp/gated-repo".to_string()).await;
+        let pipeline_id = gitforge_common::PipelineId::new();
+        let definition = gated_definition(Some(r#"files_changed() > 0"#.to_string()));
+        let run = gated_run(&pool, repo_id, pipeline_id, &definition).await;
+        let event = PipelineTriggerEvent::new(
+            pipeline_id,
+            repo_id,
+            "abc123".to_string(),
+            TriggerType::Push,
+        );
+        let engine = CiEngine::new(event, definition.clone()).await.unwrap();
+        let planned: HashMap<String, gitforge_common::JobId> = engine
+            .planned_jobs()
+            .into_iter()
+            .map(|(id, name)| (name, id))
+            .collect();
+        persist_planned_jobs(&pool, &engine, run.id, None)
+            .await
+            .unwrap();
+
+        // The runner reported success and published the classification. The
+        // durable row is written before the completion event is published,
+        // so the row runs ahead of the mirror.
+        let receipt = serde_json::json!({
+            "job_id": planned["detect-changes"].to_string(),
+            "success": true,
+            "exit_code": 0,
+            "step_results": [
+                {"exit_code": 0, "stdout": "CI_CHANGE_INCLUDE_CODE=1\nCI_CHANGE_FILE_COUNT=1\n", "stderr": ""}
+            ],
+            "artifacts": []
+        })
+        .to_string();
+        gitforge_db::queries::JobQueries::complete(
+            &pool,
+            planned["detect-changes"],
+            "succeeded",
+            &receipt,
+        )
+        .await
+        .unwrap();
+
+        // The mirror is at `Running`: the shape a control-plane restart
+        // leaves behind.
+        let started = chrono::Utc::now() - chrono::Duration::seconds(45);
+        let rows = vec![
+            (
+                planned["detect-changes"],
+                "detect-changes".to_string(),
+                gitforge_common::JobStatus::Running,
+                Some(started),
+            ),
+            (
+                planned["clippy"],
+                "clippy".to_string(),
+                gitforge_common::JobStatus::Pending,
+                None,
+            ),
+        ];
+        let rebuilt = CiEngine::rebuild(run.id, pipeline_id, repo_id, definition, &rows)
+            .await
+            .unwrap();
+        let registry: Arc<tokio::sync::RwLock<PipelineRegistry>> =
+            Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+        registry.write().await.insert(run.id, Arc::new(rebuilt));
+        let run_workspaces: Arc<
+            std::sync::Mutex<HashMap<gitforge_common::PipelineRunId, Option<String>>>,
+        > = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let scheduler = Arc::new(Scheduler::with_db(pool.clone()));
+
+        let reconciled =
+            reconcile_fenced_engines(&registry, &Some(pool.clone()), &scheduler, &run_workspaces)
+                .await;
+        assert_eq!(reconciled, 1);
+
+        let engine = registry.read().await.get(&run.id).cloned().expect("engine");
+        let state = engine.state().await;
+        assert_eq!(
+            state.jobs[&planned["detect-changes"]].status(),
+            gitforge_common::JobStatus::Succeeded
+        );
+        assert_eq!(
+            state
+                .pipeline_env
+                .get("CI_CHANGE_INCLUDE_CODE")
+                .map(String::as_str),
+            Some("1"),
+            "the receipt's classification reaches the expression environment"
+        );
+
+        // The gated tail is released and durably dispatchable.
+        let row = gitforge_db::queries::JobQueries::get(&pool, planned["clippy"])
+            .await
+            .unwrap()
+            .expect("planned row for the gated job");
+        assert_eq!(row.status, "queued", "the gated job is released");
+    }
+
+    /// The failure attribution has to come from the receipt too: a job the
+    /// runner failed with exit code 137 was not "lost while running", and
+    /// the mirror's verdict has to agree with the durable row.
+    #[tokio::test]
+    async fn test_fence_reconciliation_keeps_the_runner_failure_attribution() {
+        let (pool, repo_id) = test_pool_with_repository("/tmp/gated-repo".to_string()).await;
+        let pipeline_id = gitforge_common::PipelineId::new();
+        let definition = gated_definition(None);
+        let run = gated_run(&pool, repo_id, pipeline_id, &definition).await;
+        let event = PipelineTriggerEvent::new(
+            pipeline_id,
+            repo_id,
+            "abc123".to_string(),
+            TriggerType::Push,
+        );
+        let engine = CiEngine::new(event, definition.clone()).await.unwrap();
+        let planned: HashMap<String, gitforge_common::JobId> = engine
+            .planned_jobs()
+            .into_iter()
+            .map(|(id, name)| (name, id))
+            .collect();
+        persist_planned_jobs(&pool, &engine, run.id, None)
+            .await
+            .unwrap();
+
+        let receipt = serde_json::json!({
+            "job_id": planned["detect-changes"].to_string(),
+            "success": false,
+            "exit_code": 137,
+            "error": "job failed",
+            "step_results": [],
+            "artifacts": []
+        })
+        .to_string();
+        gitforge_db::queries::JobQueries::complete(
+            &pool,
+            planned["detect-changes"],
+            "failed",
+            &receipt,
+        )
+        .await
+        .unwrap();
+
+        let rows = vec![(
+            planned["detect-changes"],
+            "detect-changes".to_string(),
+            gitforge_common::JobStatus::Running,
+            None,
+        )];
+        let rebuilt = CiEngine::rebuild(run.id, pipeline_id, repo_id, definition, &rows)
+            .await
+            .unwrap();
+        let registry: Arc<tokio::sync::RwLock<PipelineRegistry>> =
+            Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+        registry.write().await.insert(run.id, Arc::new(rebuilt));
+        let run_workspaces: Arc<
+            std::sync::Mutex<HashMap<gitforge_common::PipelineRunId, Option<String>>>,
+        > = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let scheduler = Arc::new(Scheduler::with_db(pool.clone()));
+
+        let reconciled =
+            reconcile_fenced_engines(&registry, &Some(pool.clone()), &scheduler, &run_workspaces)
+                .await;
+        assert_eq!(reconciled, 1);
+
+        let engine = registry.read().await.get(&run.id).cloned().expect("engine");
+        let state = engine.state().await;
+        let job = &state.jobs[&planned["detect-changes"]];
+        assert_eq!(job.status(), gitforge_common::JobStatus::Failed);
+        assert_eq!(job.exit_code(), Some(137), "the runner's exit code is kept");
+        assert_eq!(
+            job.error_message().as_deref(),
+            Some("job failed"),
+            "the runner's own error is kept"
+        );
     }
 
     /// A skipped job never reaches a runner, so nothing else moves its

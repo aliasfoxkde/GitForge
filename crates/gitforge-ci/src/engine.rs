@@ -1665,6 +1665,52 @@ mod tests {
         assert!(rebuilt.state().await.jobs[&test_id].is_terminal());
     }
 
+    // A job that was running when the control plane died comes back as
+    // `Running`. The completion consumer replays the dispatch transitions
+    // before applying the runner's outcome, so the replay has to be legal
+    // from `Running` and the outcome has to land: before the fix the
+    // replay failed the `Running -> Assigned` transition and the runner's
+    // completion report was dropped from the mirror entirely.
+    #[tokio::test]
+    async fn test_completion_replay_lands_on_a_restored_running_job() {
+        let pipeline = make_pipeline();
+        let build_id = JobId::new();
+        let test_id = JobId::new();
+        let started = chrono::Utc::now() - chrono::Duration::seconds(45);
+        let rows = vec![
+            (build_id, "build".to_string(), JobStatus::Succeeded, None),
+            (
+                test_id,
+                "test".to_string(),
+                JobStatus::Running,
+                Some(started),
+            ),
+        ];
+        let rebuilt = CiEngine::rebuild(
+            PipelineRunId::new(),
+            PipelineId::new(),
+            RepoId::new(),
+            pipeline,
+            &rows,
+        )
+        .await
+        .unwrap();
+
+        // The completion consumer's replay, then the outcome.
+        let runner_id = gitforge_common::RunnerId::new();
+        rebuilt.assign_job(test_id, runner_id).await.unwrap();
+        rebuilt.start_job(test_id).await.unwrap();
+        rebuilt.succeed_job(test_id, 0).await.unwrap();
+
+        let state = rebuilt.state().await;
+        assert_eq!(state.jobs[&test_id].status(), JobStatus::Succeeded);
+        assert_eq!(
+            state.jobs[&test_id].started_at(),
+            Some(started),
+            "the durable start time survives the replay"
+        );
+    }
+
     // A name with no durable row (a pre-durable-planning run that died
     // before enqueueing its tail) keeps its fresh id and starts at Pending;
     // it must be releasable once its grafted dependencies are terminal.
