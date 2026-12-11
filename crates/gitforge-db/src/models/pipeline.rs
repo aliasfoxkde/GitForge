@@ -247,7 +247,6 @@ mod tests {
     #[test]
     fn test_pipeline_definition_serialization() {
         let def = PipelineDefinition {
-            trigger_refs: None,
             name: "test".to_string(),
             trigger_on: vec![TriggerType::Push],
             jobs: vec![],
