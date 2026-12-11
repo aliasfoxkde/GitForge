@@ -36,6 +36,11 @@ fn create_sequential_pipeline() -> PipelineDefinition {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
             JobDefinition {
                 name: "test".to_string(),
@@ -52,6 +57,11 @@ fn create_sequential_pipeline() -> PipelineDefinition {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
         ],
     }
@@ -81,6 +91,11 @@ fn create_parallel_pipeline() -> PipelineDefinition {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
             JobDefinition {
                 name: "lint".to_string(),
@@ -97,6 +112,11 @@ fn create_parallel_pipeline() -> PipelineDefinition {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
             JobDefinition {
                 name: "test".to_string(),
@@ -113,6 +133,11 @@ fn create_parallel_pipeline() -> PipelineDefinition {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
         ],
     }
@@ -271,7 +296,7 @@ async fn test_ci_engine_pipeline_completion() {
     engine.succeed_job(build_job, 0).await.unwrap();
 
     // After build succeeds, test job should become ready
-    let ready = engine.ready_jobs().await;
+    let _ready = engine.ready_jobs().await;
     // Note: The engine doesn't automatically transition jobs,
     // they need to be picked up by scheduler
 }
@@ -338,6 +363,11 @@ fn test_dag_builder_simple() {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
             JobDefinition {
                 name: "test".to_string(),
@@ -354,6 +384,11 @@ fn test_dag_builder_simple() {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
         ],
     };
@@ -425,6 +460,11 @@ fn test_dag_cycle_detection() {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
             JobDefinition {
                 name: "b".to_string(),
@@ -441,6 +481,11 @@ fn test_dag_cycle_detection() {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
             JobDefinition {
                 name: "c".to_string(),
@@ -457,6 +502,11 @@ fn test_dag_cycle_detection() {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
         ],
     };
@@ -531,6 +581,11 @@ fn test_dag_max_depth() {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
             JobDefinition {
                 name: "test".to_string(),
@@ -547,6 +602,11 @@ fn test_dag_max_depth() {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
             JobDefinition {
                 name: "deploy".to_string(),
@@ -563,6 +623,11 @@ fn test_dag_max_depth() {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
         ],
     };

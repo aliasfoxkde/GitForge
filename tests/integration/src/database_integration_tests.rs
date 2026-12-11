@@ -323,6 +323,7 @@ async fn test_multiple_pipelines_per_repo() {
         trigger_type: "push".to_string(),
         config: serde_json::json!({}),
         created_at: chrono::Utc::now(),
+        active: true,
     };
     let pipeline2 = Pipeline {
         id: PipelineId::new(),
@@ -331,6 +332,7 @@ async fn test_multiple_pipelines_per_repo() {
         trigger_type: "tag".to_string(),
         config: serde_json::json!({}),
         created_at: chrono::Utc::now(),
+        active: true,
     };
 
     PipelineQueries::create(&pool, &pipeline1).await.unwrap();

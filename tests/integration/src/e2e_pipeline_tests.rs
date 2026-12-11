@@ -45,6 +45,7 @@ async fn setup_complete_pipeline_db(pool: &Pool) -> (User, Repository, Pipeline,
         trigger_type: "push".to_string(),
         config: serde_json::json!({}),
         created_at: chrono::Utc::now(),
+        active: true,
     };
     PipelineQueries::create(pool, &pipeline).await.unwrap();
 
@@ -259,6 +260,11 @@ async fn test_ci_engine_pipeline_to_yaml() {
             timeout: Some("30m".to_string()),
             retry: Some(2),
             skip_if: None,
+            volumes: Vec::new(),
+            cache: None,
+            runs_on: Vec::new(),
+            lane: Default::default(),
+            fault: None,
         }],
     };
 
@@ -322,6 +328,11 @@ fn test_job_definition_has_dependencies() {
         timeout: None,
         retry: None,
         skip_if: None,
+        volumes: Vec::new(),
+        cache: None,
+        runs_on: Vec::new(),
+        lane: Default::default(),
+        fault: None,
     };
     assert!(!job_no_deps.has_dependencies());
 
@@ -334,6 +345,11 @@ fn test_job_definition_has_dependencies() {
         timeout: None,
         retry: None,
         skip_if: None,
+        volumes: Vec::new(),
+        cache: None,
+        runs_on: Vec::new(),
+        lane: Default::default(),
+        fault: None,
     };
     assert!(job_with_deps.has_dependencies());
 }
@@ -388,6 +404,11 @@ async fn test_end_to_end_pipeline_execution() {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
             JobDefinition {
                 name: "test".to_string(),
@@ -404,6 +425,11 @@ async fn test_end_to_end_pipeline_execution() {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
         ],
     };
@@ -471,6 +497,11 @@ async fn test_concurrent_jobs_in_pipeline() {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
             JobDefinition {
                 name: "format".to_string(),
@@ -487,6 +518,11 @@ async fn test_concurrent_jobs_in_pipeline() {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
             JobDefinition {
                 name: "build".to_string(),
@@ -503,6 +539,11 @@ async fn test_concurrent_jobs_in_pipeline() {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
         ],
     };

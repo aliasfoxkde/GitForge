@@ -34,6 +34,7 @@ pub fn create_test_pipeline(repo_id: RepoId) -> Pipeline {
         trigger_type: "push".to_string(),
         config: serde_json::json!({}),
         created_at: chrono::Utc::now(),
+        active: true,
     }
 }
 
@@ -76,6 +77,11 @@ pub fn create_simple_pipeline_definition() -> PipelineDefinition {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
             JobDefinition {
                 name: "test".to_string(),
@@ -92,6 +98,11 @@ pub fn create_simple_pipeline_definition() -> PipelineDefinition {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
         ],
     }

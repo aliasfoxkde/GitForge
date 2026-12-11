@@ -5,6 +5,7 @@
 
 use gitforge_runner::{RunnerAgent, RunnerConfig};
 use gitforge_runner::executor::{ExecutableJob, JobStep, JobResult, JobExecutor};
+use gitforge_sandbox::pool::PoolIdentity;
 use gitforge_common::{JobId, PipelineRunId};
 use std::collections::HashMap;
 
@@ -146,7 +147,8 @@ fn test_job_result_failure() {
 /// Test job executor creation (requires Docker, may fail)
 #[tokio::test]
 async fn test_job_executor_creation() {
-    let executor = JobExecutor::new().await;
+    let identity = PoolIdentity::new("integration-test@localhost", "integration-generation");
+    let executor = JobExecutor::new(identity).await;
     // This may fail if Docker is not available
     // In that case we skip - this is expected in CI without Docker
     if executor.is_ok() {
