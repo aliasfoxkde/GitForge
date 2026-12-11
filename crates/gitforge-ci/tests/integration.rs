@@ -41,6 +41,7 @@ fn make_pipeline(jobs: Vec<(&str, Vec<&str>)>) -> PipelineDefinition {
         .collect();
 
     PipelineDefinition {
+        trigger_refs: None,
         name: "test-pipeline".to_string(),
         version: "1.0".to_string(),
         trigger_on: vec![TriggerType::Push],
@@ -222,6 +223,7 @@ async fn test_workspace_escape_attempt() {
     }];
 
     let pipeline = PipelineDefinition {
+        trigger_refs: None,
         name: "escape-test".to_string(),
         version: "1.0".to_string(),
         trigger_on: vec![TriggerType::Push],

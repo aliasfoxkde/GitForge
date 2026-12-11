@@ -55,6 +55,7 @@ pub fn create_test_runner(name: &str, runner_type: RunnerType) -> Runner {
 /// Create a simple pipeline definition for testing
 pub fn create_simple_pipeline_definition() -> PipelineDefinition {
     PipelineDefinition {
+        trigger_refs: None,
         name: "test-pipeline".to_string(),
         version: "1.0".to_string(),
         trigger_on: vec![TriggerType::Push],

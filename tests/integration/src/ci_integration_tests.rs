@@ -15,6 +15,7 @@ use std::collections::HashMap;
 /// Create a simple pipeline definition with two sequential jobs
 fn create_sequential_pipeline() -> PipelineDefinition {
     PipelineDefinition {
+        trigger_refs: None,
         name: "sequential-pipeline".to_string(),
         version: "1.0".to_string(),
         trigger_on: vec![TriggerType::Push],
@@ -59,6 +60,7 @@ fn create_sequential_pipeline() -> PipelineDefinition {
 /// Create a parallel pipeline where build and lint can run concurrently
 fn create_parallel_pipeline() -> PipelineDefinition {
     PipelineDefinition {
+        trigger_refs: None,
         name: "parallel-pipeline".to_string(),
         version: "1.0".to_string(),
         trigger_on: vec![TriggerType::Push],
@@ -315,6 +317,7 @@ async fn test_ci_engine_graph_access() {
 #[test]
 fn test_dag_builder_simple() {
     let pipeline = PipelineDefinition {
+        trigger_refs: None,
         name: "test".to_string(),
         version: "1.0".to_string(),
         trigger_on: vec![],
@@ -401,6 +404,7 @@ fn test_dag_topological_order() {
 fn test_dag_cycle_detection() {
     // Create a pipeline with a cycle: build -> test -> build
     let pipeline = PipelineDefinition {
+        trigger_refs: None,
         name: "cyclic".to_string(),
         version: "1.0".to_string(),
         trigger_on: vec![],
@@ -506,6 +510,7 @@ fn test_dag_dependents() {
 fn test_dag_max_depth() {
     // Pipeline: build -> test -> deploy (depth 2)
     let pipeline = PipelineDefinition {
+        trigger_refs: None,
         name: "depth-test".to_string(),
         version: "1.0".to_string(),
         trigger_on: vec![],

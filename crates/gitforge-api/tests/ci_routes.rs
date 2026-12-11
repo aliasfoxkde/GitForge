@@ -705,6 +705,7 @@ async fn job_and_run_routes_reject_malformed_ids() {
 /// way `.gitforge-ci.yaml` ingestion stores it.
 fn entry_job_definition() -> Value {
     serde_json::to_value(PipelineDefinition {
+        trigger_refs: None,
         name: "webhook-replay-pipeline".to_string(),
         version: "1.0".to_string(),
         trigger_on: vec![TriggerType::Push],

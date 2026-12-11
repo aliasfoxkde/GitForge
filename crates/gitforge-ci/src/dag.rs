@@ -302,6 +302,7 @@ mod tests {
         job.cache = Some(gitforge_common::JobCache::default());
 
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -326,6 +327,7 @@ mod tests {
     #[test]
     fn test_build_simple_dag() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -355,6 +357,7 @@ mod tests {
         job.env.insert("CI_JOB_ONLY".to_string(), "job".to_string());
 
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -386,6 +389,7 @@ mod tests {
         // map, so the DAG builder is what carries it into every job — a
         // job that never receives it cannot diff against the push.
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -420,6 +424,7 @@ mod tests {
         ];
 
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -438,6 +443,7 @@ mod tests {
     #[test]
     fn test_reject_missing_dependency() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -453,6 +459,7 @@ mod tests {
     #[test]
     fn test_reject_duplicate_job_name() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -468,6 +475,7 @@ mod tests {
     #[test]
     fn test_topological_order() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -506,6 +514,7 @@ mod tests {
     #[test]
     fn test_max_depth_single_job() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -521,6 +530,7 @@ mod tests {
     #[test]
     fn test_max_depth_nested() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -542,6 +552,7 @@ mod tests {
     #[test]
     fn test_get_by_name_found() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -557,6 +568,7 @@ mod tests {
     #[test]
     fn test_get_by_name_not_found() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -572,6 +584,7 @@ mod tests {
     #[test]
     fn test_dependents() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -596,6 +609,7 @@ mod tests {
     #[test]
     fn test_dependents_none() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -615,6 +629,7 @@ mod tests {
     #[test]
     fn test_entry_points() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -633,6 +648,7 @@ mod tests {
     #[test]
     fn test_multiple_entry_points() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -657,6 +673,7 @@ mod tests {
     #[test]
     fn test_get_node_by_id() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -676,6 +693,7 @@ mod tests {
     #[test]
     fn test_get_node_by_id_not_found() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],

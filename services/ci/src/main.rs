@@ -2866,6 +2866,28 @@ async fn handle_push_event(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(repo_id, pipeline.clone());
+
+    // A pipeline may name the refs whose pushes trigger it. The check
+    // runs HERE — after the committed definition is authoritative, before
+    // any run row exists — so a push to a filtered ref costs no build slot
+    // and leaves no run behind. The push itself still happened and is
+    // still visible in the repository; only the CI run is skipped.
+    //
+    // The sha is in the log line on purpose: the delivered trigger event
+    // for a filtered push has no run, and the lane sentinel reads the
+    // journal to tell that explained case from a lost event.
+    if let Some(patterns) = pipeline.trigger_refs.as_deref() {
+        if !gitforge_ci::pipeline::ref_matches(patterns, ref_name) {
+            tracing::info!(
+                repo = %repo_id,
+                ref_name = %ref_name,
+                sha = %payload.new_hash,
+                "ignoring push to a ref the pipeline does not trigger on"
+            );
+            return Ok(TriggerOutcome::Ignored);
+        }
+    }
+
     let requested_workspace = workspace_paths
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -4076,6 +4098,7 @@ pub fn create_trigger_event(
 /// Create a default pipeline definition
 fn create_default_pipeline(repo_id: &str) -> PipelineDefinition {
     PipelineDefinition {
+        trigger_refs: None,
         name: format!("{repo_id}-pipeline"),
         version: "1.0".to_string(),
         trigger_on: vec![TriggerType::Push],
@@ -5309,6 +5332,7 @@ mod tests {
             runs_on: Vec::new(),
         };
         let definition = PipelineDefinition {
+            trigger_refs: None,
             name: "planning-test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![TriggerType::Push],
@@ -5554,6 +5578,7 @@ mod tests {
             runs_on: Vec::new(),
         };
         let definition = PipelineDefinition {
+            trigger_refs: None,
             name: "stall-test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![TriggerType::Push],
@@ -6869,6 +6894,152 @@ jobs:
         );
     }
 
+    // --- Trigger ref filtering ---
+    //
+    // Every pushed ref used to create a run, so pushing an `archive/*`
+    // branch cost the primary branch its build slot: on 2026-12-11 four
+    // archive pushes created four runs, three of which failed at `clippy`
+    // and deferred `master`'s own `clippy` with
+    // `deferred_reason=resource_class_conflict`. A pipeline may now name
+    // the refs whose pushes trigger it.
+
+    /// The same two-job definition as `push_base_pipeline`, restricted to
+    /// the refs it wants to build.
+    fn filtered_pipeline(trigger_refs: Vec<String>) -> PipelineDefinition {
+        PipelineDefinition {
+            trigger_refs: Some(trigger_refs),
+            name: "filtered-pipeline".to_string(),
+            version: "1.0".to_string(),
+            trigger_on: vec![TriggerType::Push],
+            environment: HashMap::new(),
+            jobs: vec![JobDefinition {
+                name: "echo".to_string(),
+                image: "rust:latest".to_string(),
+                needs: Vec::new(),
+                env: HashMap::new(),
+                steps: vec![StepDefinition {
+                    name: "echo-step".to_string(),
+                    run: "true".to_string(),
+                    env: None,
+                    working_directory: None,
+                    condition: None,
+                }],
+                timeout: None,
+                retry: None,
+                skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                lane: Default::default(),
+                fault: None,
+            }],
+        }
+    }
+
+    /// A push envelope for a named ref.
+    fn push_envelope_for_ref(repo_id: gitforge_common::RepoId, ref_name: &str) -> EventEnvelope {
+        EventEnvelope::new(
+            EventType::PushReceived,
+            EventPayload::PushReceived(PushReceivedPayload {
+                repo_id,
+                ref_name: ref_name.to_string(),
+                old_hash: "a".repeat(40),
+                new_hash: "b".repeat(40),
+                pusher_id: None,
+                pipeline_id: None,
+            }),
+            Some(repo_id),
+            None,
+        )
+    }
+
+    /// Drive one push through `handle_push_event` with a definition that
+    /// names its trigger refs, and report what the push produced.
+    async fn push_with_filter(trigger_refs: Vec<String>, ref_name: &str) -> TriggerOutcome {
+        let pool = gitforge_db::Pool::memory().await.expect("memory pool");
+        pool.migrate().await.expect("migrate");
+        let user = gitforge_db::models::User::new(
+            "filter-owner".to_string(),
+            "filter-owner@example.test".to_string(),
+            "hash".to_string(),
+        );
+        gitforge_db::queries::UserQueries::create(&pool, &user)
+            .await
+            .expect("create user");
+        let repo_id = gitforge_common::RepoId::new();
+        gitforge_db::queries::RepoQueries::create(
+            &pool,
+            &gitforge_db::models::Repository::new_with_id(
+                repo_id,
+                "filter-repo".to_string(),
+                user.id,
+                std::env::temp_dir()
+                    .join(format!("gitforge-filter-{repo_id}"))
+                    .display()
+                    .to_string(),
+            ),
+        )
+        .await
+        .expect("create repository");
+
+        let scheduler = Arc::new(Scheduler::new());
+        let pipeline_cache: Arc<std::sync::Mutex<PipelineCache>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        pipeline_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(repo_id, filtered_pipeline(trigger_refs));
+        let workspace_paths: Arc<
+            std::sync::Mutex<HashMap<gitforge_common::RepoId, Option<String>>>,
+        > = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        workspace_paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(repo_id, Some("/tmp/gitforge-filter-workspace".to_string()));
+        let run_workspace_paths = run_workspace_paths_cache();
+        let pipeline_registry: Arc<tokio::sync::RwLock<PipelineRegistry>> =
+            Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+
+        handle_push_event(
+            &push_envelope_for_ref(repo_id, ref_name),
+            &scheduler,
+            &pipeline_cache,
+            Some(&pool),
+            &workspace_paths,
+            &run_workspace_paths,
+            &pipeline_registry,
+        )
+        .await
+        .expect("a push is consumed")
+    }
+
+    #[tokio::test]
+    async fn test_push_to_a_filtered_ref_starts_no_run() {
+        let outcome = push_with_filter(
+            vec!["refs/heads/master".to_string()],
+            "refs/heads/archive/provider-neutral-harness-20261211",
+        )
+        .await;
+
+        assert!(
+            matches!(outcome, TriggerOutcome::Ignored),
+            "a push to a ref the pipeline does not trigger on must start no run"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_push_to_a_triggering_ref_starts_a_run() {
+        let outcome = push_with_filter(
+            vec!["refs/heads/master".to_string(), "refs/tags/*".to_string()],
+            "refs/tags/v0.16.3",
+        )
+        .await;
+
+        assert!(
+            matches!(outcome, TriggerOutcome::Started(_)),
+            "a push to a ref the pipeline names must start a run"
+        );
+    }
+
     // --- Push base publication (CI_PUSH_BASE_SHA) ---
     //
     // The CI workspace clones AFTER the push landed, so inside the
@@ -6903,6 +7074,7 @@ jobs:
             runs_on: Vec::new(),
         };
         PipelineDefinition {
+            trigger_refs: None,
             name: "push-base-pipeline".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![TriggerType::Push],
@@ -7414,6 +7586,7 @@ jobs:
             condition: None,
         };
         PipelineDefinition {
+            trigger_refs: None,
             name: "gated-test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![TriggerType::Push],

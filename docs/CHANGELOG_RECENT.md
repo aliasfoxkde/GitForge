@@ -9,6 +9,20 @@ All notable changes to GitForge will be documented in this file.
 - **Durable runner admission control**: pause requeues unstarted assignments
   and fences new durable assignments and starts. Running jobs remain untouched
   and must drain before host maintenance.
+- **Pipeline triggers can name the refs they build** (`trigger_refs`): every
+  pushed ref used to create a run, so pushing an `archive/*` branch spent the
+  primary branch's build slot on code nobody was waiting for — on 2026-12-11
+  four archive pushes created four runs, three of which failed at `clippy`
+  and deferred `master`'s own `clippy` with
+  `deferred_reason=resource_class_conflict`. A pipeline may now declare the
+  refs whose pushes trigger it; the check happens at trigger time, after the
+  committed definition is authoritative and before any run row exists, so a
+  filtered push costs no build slot and leaves no run behind. The patterns
+  are matched against the full ref name (`refs/heads/master`), with `*` as the
+  only wildcard; an absent or empty list means "no filter", so declaring the
+  key can never silence a pipeline by accident. A binary that predates the
+  field refuses a committed definition that carries it, so the key may only
+  be committed to a repository after the new binary is deployed.
 
 ### Changed
 

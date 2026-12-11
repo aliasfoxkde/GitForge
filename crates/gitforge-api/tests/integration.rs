@@ -109,6 +109,7 @@ async fn webhook_fixture(
 
 fn webhook_definition(job: JobDefinition) -> serde_json::Value {
     serde_json::to_value(PipelineDefinition {
+        trigger_refs: None,
         name: "webhook-pipeline".to_string(),
         version: "1.0".to_string(),
         trigger_on: vec![TriggerType::Push],
@@ -2112,6 +2113,7 @@ async fn test_api_webhook_trigger_success() {
     // Create a pipeline first with the same typed contract that the webhook
     // deserializes from persisted configuration.
     let pipeline_definition = PipelineDefinition {
+        trigger_refs: None,
         name: "test-pipeline".to_string(),
         version: "1.0".to_string(),
         trigger_on: vec![TriggerType::Push],

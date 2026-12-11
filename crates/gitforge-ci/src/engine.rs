@@ -989,6 +989,7 @@ mod tests {
     #[test]
     fn test_image_allowlist_unset_permits_anything() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "p".to_string(),
             version: "1".to_string(),
             trigger_on: vec![TriggerType::Push],
@@ -1001,6 +1002,7 @@ mod tests {
     #[test]
     fn test_image_allowlist_refuses_non_allowlisted_registry() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "p".to_string(),
             version: "1".to_string(),
             trigger_on: vec![TriggerType::Push],
@@ -1016,6 +1018,7 @@ mod tests {
     #[test]
     fn test_image_allowlist_refuses_unpinned_reference() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "p".to_string(),
             version: "1".to_string(),
             trigger_on: vec![TriggerType::Push],
@@ -1031,6 +1034,7 @@ mod tests {
     #[test]
     fn test_image_allowlist_accepts_digest_pinned_allowlisted() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "p".to_string(),
             version: "1".to_string(),
             trigger_on: vec![TriggerType::Push],
@@ -1051,6 +1055,7 @@ mod tests {
         // A registry "5001" must not match "localhost:50010/..." — prefix
         // matching extends only at '/' or ':' after the full prefix.
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "p".to_string(),
             version: "1".to_string(),
             trigger_on: vec![TriggerType::Push],
@@ -1066,6 +1071,7 @@ mod tests {
 
     fn make_pipeline() -> PipelineDefinition {
         PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![TriggerType::Push],
@@ -1142,6 +1148,7 @@ mod tests {
             runs_on: Vec::new(),
         };
         PipelineDefinition {
+            trigger_refs: None,
             name: "test-parallel".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![TriggerType::Push],
@@ -1757,6 +1764,7 @@ mod tests {
             condition: None,
         };
         PipelineDefinition {
+            trigger_refs: None,
             name: "gated".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![TriggerType::Push],

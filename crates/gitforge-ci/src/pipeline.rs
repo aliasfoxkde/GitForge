@@ -112,6 +112,55 @@ impl TriggerType {
     }
 }
 
+/// Whether a pushed ref matches a `trigger_refs` pattern list.
+///
+/// The patterns are matched against the FULL ref name
+/// (`refs/heads/master`, `refs/tags/v0.1.0`); `*` is the only wildcard and
+/// matches any run of characters. An absent or empty list means "no
+/// filter" — every ref triggers — so declaring the key with an empty list
+/// can never silence a pipeline by accident.
+///
+/// An empty pattern matches nothing but the empty ref name: a blank entry
+/// is a typo, and treating it as "match everything" would re-open the hole
+/// the filter exists to close.
+pub fn ref_matches(patterns: &[String], ref_name: &str) -> bool {
+    if patterns.is_empty() {
+        return true;
+    }
+    patterns
+        .iter()
+        .any(|pattern| glob_matches(pattern.trim(), ref_name))
+}
+
+/// Match one glob pattern against one ref name.
+///
+/// Only `*` is a wildcard. The pattern is split on it, the leading segment
+/// must match the start of the text, the trailing segment the end, and the
+/// segments in between are found in order.
+fn glob_matches(pattern: &str, text: &str) -> bool {
+    if pattern.is_empty() {
+        return text.is_empty();
+    }
+    let mut segments = pattern.split('*');
+    let head = segments.next().unwrap_or_default();
+    if !text.starts_with(head) {
+        return false;
+    }
+    let mut rest = &text[head.len()..];
+    let mut middle: Vec<&str> = segments.collect();
+    let tail = middle.pop();
+    for segment in middle {
+        match rest.find(segment) {
+            Some(index) => rest = &rest[index + segment.len()..],
+            None => return false,
+        }
+    }
+    match tail {
+        Some(tail) => rest.ends_with(tail),
+        None => rest.is_empty(),
+    }
+}
+
 /// Pipeline definition (loaded from `.gitforge.yml`; legacy `.gitforce.yml`
 /// accepted)
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,6 +172,17 @@ pub struct PipelineDefinition {
     /// Absent in older pipelines; an empty map is the safe default.
     #[serde(default)]
     pub environment: HashMap<String, String>,
+    /// Optional: the refs whose pushes trigger this pipeline.
+    ///
+    /// Absent in older pipelines, and then every pushed ref triggers — the
+    /// behavior that let an `archive/*` push create a run that cost the
+    /// primary branch its build slot. When present, the patterns are
+    /// matched against the full ref name (`refs/heads/master`), with `*`
+    /// as the only wildcard. An empty list means "no filter", not "no
+    /// triggers": a pipeline that names the key with nothing in it keeps
+    /// running rather than falling silent.
+    #[serde(default)]
+    pub trigger_refs: Option<Vec<String>>,
     pub jobs: Vec<JobDefinition>,
 }
 
@@ -267,7 +327,14 @@ lazy_static::lazy_static! {
     static ref EMPTY_ENV: HashMap<String, String> = HashMap::new();
 }
 
-const PIPELINE_KEYS: &[&str] = &["name", "version", "trigger_on", "environment", "jobs"];
+const PIPELINE_KEYS: &[&str] = &[
+    "name",
+    "version",
+    "trigger_on",
+    "environment",
+    "trigger_refs",
+    "jobs",
+];
 const JOB_KEYS: &[&str] = &[
     "name", "image", "needs", "env", "steps", "timeout", "retry", "skip_if", "volumes", "cache",
     "runs_on", "lane", "fault",
@@ -361,6 +428,80 @@ const JOB_KEYS_NO_FAULT: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_ref_matches_exact_and_glob() {
+        let patterns = vec![
+            "refs/heads/master".to_string(),
+            "refs/heads/release/*".to_string(),
+            "refs/tags/*".to_string(),
+        ];
+        assert!(ref_matches(&patterns, "refs/heads/master"));
+        assert!(ref_matches(&patterns, "refs/heads/release/2026-12"));
+        assert!(ref_matches(&patterns, "refs/tags/v0.16.3"));
+        assert!(!ref_matches(&patterns, "refs/heads/archive/old"));
+        assert!(!ref_matches(&patterns, "refs/heads/master-old"));
+        assert!(!ref_matches(&patterns, "refs/heads/feature/master"));
+    }
+
+    #[test]
+    fn test_ref_matches_without_a_filter_matches_everything() {
+        // An absent or empty list is "no filter": a pipeline that names the
+        // key with nothing in it must keep running.
+        assert!(ref_matches(&[], "refs/heads/anything"));
+        assert!(ref_matches(&[], "refs/tags/v1"));
+    }
+
+    #[test]
+    fn test_ref_matches_ignores_surrounding_space() {
+        let patterns = vec!["  refs/heads/master  ".to_string()];
+        assert!(ref_matches(&patterns, "refs/heads/master"));
+    }
+
+    #[test]
+    fn test_parse_pipeline_with_trigger_refs() {
+        let yaml = r#"
+name: filtered
+version: "1.0"
+trigger_on:
+  - push
+environment: {}
+trigger_refs:
+  - refs/heads/master
+  - refs/tags/*
+jobs:
+  - name: build
+    image: rust:latest
+    steps:
+      - name: build
+        run: cargo build
+"#;
+        let pipeline = PipelineDefinition::parse(yaml).unwrap();
+        let patterns = pipeline.trigger_refs.expect("the filter is parsed");
+        assert_eq!(patterns.len(), 2);
+        assert!(ref_matches(&patterns, "refs/heads/master"));
+        assert!(ref_matches(&patterns, "refs/tags/v0.16.3"));
+        assert!(!ref_matches(&patterns, "refs/heads/archive/old"));
+    }
+
+    #[test]
+    fn test_parse_pipeline_without_trigger_refs_has_no_filter() {
+        let yaml = r#"
+name: unfiltered
+version: "1.0"
+trigger_on:
+  - push
+environment: {}
+jobs:
+  - name: build
+    image: rust:latest
+    steps:
+      - name: build
+        run: cargo build
+"#;
+        let pipeline = PipelineDefinition::parse(yaml).unwrap();
+        assert_eq!(pipeline.trigger_refs, None);
+    }
 
     #[test]
     fn test_parse_pipeline() {
@@ -540,6 +681,7 @@ jobs:
     #[test]
     fn test_pipeline_definition_to_yaml() {
         let def = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![TriggerType::Push],
@@ -720,6 +862,7 @@ jobs:
     #[test]
     fn test_with_push_base_publishes_the_base_in_the_clone_only() {
         let original = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![TriggerType::Push],
@@ -741,6 +884,7 @@ jobs:
     #[test]
     fn test_with_push_base_without_a_base_publishes_nothing() {
         let original = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![TriggerType::Push],
@@ -760,6 +904,7 @@ jobs:
     #[test]
     fn test_with_push_base_keeps_the_existing_environment() {
         let original = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![TriggerType::Push],

@@ -239,6 +239,7 @@ jobs:
 #[tokio::test]
 async fn test_ci_engine_pipeline_to_yaml() {
     let pipeline = PipelineDefinition {
+        trigger_refs: None,
         name: "yaml-test".to_string(),
         version: "1.0".to_string(),
         trigger_on: vec![TriggerType::Manual],
@@ -366,6 +367,7 @@ fn test_step_definition_env() {
 async fn test_end_to_end_pipeline_execution() {
     // 1. Create pipeline definition
     let pipeline_def = PipelineDefinition {
+        trigger_refs: None,
         name: "e2e-pipeline".to_string(),
         version: "1.0".to_string(),
         trigger_on: vec![TriggerType::Push],
@@ -448,6 +450,7 @@ async fn test_end_to_end_pipeline_execution() {
 #[tokio::test]
 async fn test_concurrent_jobs_in_pipeline() {
     let pipeline_def = PipelineDefinition {
+        trigger_refs: None,
         name: "concurrent-pipeline".to_string(),
         version: "1.0".to_string(),
         trigger_on: vec![TriggerType::Push],
