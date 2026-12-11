@@ -6929,6 +6929,7 @@ jobs:
                 skip_if: None,
                 volumes: Vec::new(),
                 cache: None,
+                runs_on: Vec::new(),
                 lane: Default::default(),
                 fault: None,
             }],
