@@ -1198,12 +1198,10 @@ impl RunnerAgent {
                                     if accepted {
                                         pending_drain_ack = None;
                                     } else if pending_generation != Some(generation) {
-                                        let active_job_ids: Vec<String> = heartbeat_active_jobs
-                                            .snapshot()
-                                            .await
-                                            .iter()
-                                            .cloned()
-                                            .collect();
+                                        let active_job_ids: Vec<String> = {
+                                            let guard = heartbeat_active_jobs.lock().await;
+                                            guard.iter().cloned().collect()
+                                        };
                                         match heartbeat_sandbox
                                             .owned_container_ids(&active_job_ids)
                                             .await
