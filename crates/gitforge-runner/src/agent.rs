@@ -1143,9 +1143,16 @@ impl RunnerAgent {
         let is_running = self.is_running.clone();
         let scheduler_lost = self.scheduler_lost.clone();
         let heartbeat_paused = admission_paused.clone();
+        let heartbeat_active_jobs = self.active_jobs.clone();
+        let heartbeat_sandbox = self.sandbox.clone();
         let heartbeat_handle = tokio::spawn(async move {
             let mut ticker = interval(Duration::from_secs(heartbeat_interval));
             let mut guard = HeartbeatGuard::default();
+            // Drain attestation: the scheduler answers each beat with its
+            // pause generation, and a paused runner reports the work it still
+            // holds on a following beat. The ack is kept until the scheduler
+            // confirms it, so a lost request is retried.
+            let mut pending_drain_ack: Option<serde_json::Value> = None;
             loop {
                 ticker.tick().await;
                 if !*is_running.read().await {
@@ -1157,6 +1164,10 @@ impl RunnerAgent {
                 let mut heartbeat_request = heartbeat_client.post(&url);
                 if let Some(token) = &heartbeat_token {
                     heartbeat_request = heartbeat_request.bearer_auth(token);
+                }
+                if let Some(ack) = pending_drain_ack.clone() {
+                    heartbeat_request =
+                        heartbeat_request.json(&serde_json::json!({ "drain_ack": ack }));
                 }
                 let outcome = match heartbeat_request.send().await {
                     Ok(response) => {
@@ -1171,6 +1182,49 @@ impl RunnerAgent {
                                     .and_then(serde_json::Value::as_bool)
                                     .unwrap_or(false);
                                 heartbeat_paused.store(paused, Ordering::SeqCst);
+                                if paused {
+                                    let generation = body
+                                        .get("pause_generation")
+                                        .and_then(serde_json::Value::as_i64)
+                                        .unwrap_or(0);
+                                    let accepted = body
+                                        .get("drain_ack_accepted")
+                                        .and_then(serde_json::Value::as_bool)
+                                        == Some(true);
+                                    let pending_generation = pending_drain_ack
+                                        .as_ref()
+                                        .and_then(|ack| ack.get("generation"))
+                                        .and_then(serde_json::Value::as_i64);
+                                    if accepted {
+                                        pending_drain_ack = None;
+                                    } else if pending_generation != Some(generation) {
+                                        let active_job_ids: Vec<String> = heartbeat_active_jobs
+                                            .snapshot()
+                                            .await
+                                            .iter()
+                                            .cloned()
+                                            .collect();
+                                        match heartbeat_sandbox
+                                            .owned_container_ids(&active_job_ids)
+                                            .await
+                                        {
+                                            Ok(owned_container_ids) => {
+                                                pending_drain_ack = Some(serde_json::json!({
+                                                    "generation": generation,
+                                                    "active_job_ids": active_job_ids,
+                                                    "owned_container_ids": owned_container_ids,
+                                                }));
+                                            }
+                                            Err(error) => tracing::warn!(
+                                                %error,
+                                                "drain acknowledgement deferred: cannot enumerate owned containers"
+                                            ),
+                                        }
+                                    }
+                                } else {
+                                    // Resumed: nothing left to attest.
+                                    pending_drain_ack = None;
+                                }
                             }
                             HeartbeatOutcome::Delivered
                         } else if matches!(status.as_u16(), 401 | 403 | 404) {

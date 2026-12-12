@@ -184,6 +184,42 @@ impl DockerSandbox {
     /// ownership label, so unrelated containers are never considered. Public
     /// so callers that abandon an acquisition (timeout, creation error) can
     /// reap the half-created container instead of leaking it.
+    /// Container ids this runner currently owns for `active_job_ids`.
+    ///
+    /// Containers are labeled `com.gitforce.managed=true` and
+    /// `com.gitforce.job_id=<id>` at creation, so this is an ownership read,
+    /// not a name guess. Used for drain attestation: a runner reports the
+    /// containers it actually holds, and an unreadable list must not be
+    /// reported as "none".
+    pub async fn owned_container_ids(&self, active_job_ids: &[String]) -> Result<Vec<String>> {
+        let Some(docker) = &self.docker else {
+            return Ok(Vec::new());
+        };
+        let mut filters = HashMap::new();
+        filters.insert(
+            "label".to_string(),
+            vec!["com.gitforce.managed=true".to_string()],
+        );
+        let containers = docker
+            .list_containers(Some(ListContainersOptions {
+                all: true,
+                filters: Some(filters),
+                ..Default::default()
+            }))
+            .await
+            .map_err(|e| Error::sandbox(format!("failed to list job containers: {e}")))?;
+        Ok(containers
+            .into_iter()
+            .filter_map(|container| {
+                let job_id = container.labels.as_ref()?.get("com.gitforce.job_id")?;
+                if !active_job_ids.iter().any(|active| active == job_id) {
+                    return None;
+                }
+                container.id
+            })
+            .collect())
+    }
+
     pub async fn remove_job_containers(&self, job_id: JobId) -> Result<()> {
         let Some(ref docker) = self.docker else {
             return Ok(());
