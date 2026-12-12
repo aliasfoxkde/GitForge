@@ -219,6 +219,11 @@ pub struct JobDefinition {
     /// assigner uses it for per-lane admission and reserved fast-lane
     /// capacity. Absent means Standard — pre-lane pipelines keep their
     /// legacy scheduling behavior exactly.
+    /// Runner capabilities this job requires (DRS-505 / upstream #369).
+    /// A job with `runs_on` requirements is only scheduled on runners whose
+    /// advertised labels cover every requirement.
+    #[serde(default)]
+    pub runs_on: Vec<String>,
     #[serde(default)]
     pub lane: gitforge_common::Lane,
     /// Failure-injection request (M10). Only parsed when the deployment
@@ -265,7 +270,7 @@ lazy_static::lazy_static! {
 const PIPELINE_KEYS: &[&str] = &["name", "version", "trigger_on", "environment", "jobs"];
 const JOB_KEYS: &[&str] = &[
     "name", "image", "needs", "env", "steps", "timeout", "retry", "skip_if", "volumes", "cache",
-    "lane", "fault",
+    "runs_on", "lane", "fault",
 ];
 
 /// Reject YAML keys the parser would otherwise silently drop. A stale binary
@@ -316,7 +321,9 @@ fn reject_unknown_keys(value: &serde_yaml::Value, allow_fault: bool) -> Result<(
     if let Some(jobs) = jobs.as_sequence() {
         for (idx, job) in jobs.iter().enumerate() {
             let Some(job) = job.as_mapping() else {
-                continue;
+                return Err(format!(
+                    "job #{idx} is not a mapping (got {job:?}); each job must be a mapping with name/image/steps"
+                ));
             };
             let name = job
                 .get(serde_yaml::Value::from("name"))
@@ -348,7 +355,7 @@ fn reject_unknown_keys(value: &serde_yaml::Value, allow_fault: bool) -> Result<(
 /// unknown-key error plus a rollout-specific hint.
 const JOB_KEYS_NO_FAULT: &[&str] = &[
     "name", "image", "needs", "env", "steps", "timeout", "retry", "skip_if", "volumes", "cache",
-    "lane",
+    "runs_on", "lane",
 ];
 
 #[cfg(test)]
@@ -556,7 +563,9 @@ jobs:
             volumes: Vec::new(),
             cache: None,
             lane: Default::default(),
+            retry: None,
             fault: None,
+            runs_on: Vec::new(),
         };
         assert!(job.has_dependencies());
 
@@ -571,7 +580,9 @@ jobs:
             volumes: Vec::new(),
             cache: None,
             lane: Default::default(),
+            retry: None,
             fault: None,
+            runs_on: Vec::new(),
         };
         assert!(!job2.has_dependencies());
     }

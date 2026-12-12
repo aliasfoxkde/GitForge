@@ -1,6 +1,6 @@
-//! GitForce Database Library
+//! GitForge Database Library
 //!
-//! Database models and queries for GitForce entities.
+//! Database models and queries for GitForge entities.
 
 pub mod connection;
 pub mod models;

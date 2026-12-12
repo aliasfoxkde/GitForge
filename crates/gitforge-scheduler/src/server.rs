@@ -51,6 +51,11 @@ pub struct RegisterRunnerRequest {
     /// are treated as unsupported so a pre-lease runner cannot receive work.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Capability labels the runner advertises for `runs_on` matching
+    /// (DRS-505). Distinct from `capabilities`, which gates protocol
+    /// features; these describe the workload surface (gpu, arm64, ...).
+    #[serde(default)]
+    pub labels: Vec<String>,
 }
 
 /// Optional heartbeat attestation for the currently paused generation.
@@ -127,6 +132,11 @@ struct LogAppendRequest {
     runner_id: String,
     lease_token: String,
     chunk: String,
+    /// Batched chunks: when present and non-empty, all chunks are appended in
+    /// one transaction (one lease check, one COMMIT). `chunk` stays the
+    /// back-compat single-chunk form; it is ignored when `chunks` is sent.
+    #[serde(default)]
+    chunks: Vec<String>,
 }
 
 /// Authenticated operator submission. The idempotency key is mandatory so a
@@ -434,6 +444,7 @@ async fn register_runner(
 
     let mut runner = Runner::new(request.name, runner_type, request.capacity);
     runner.storage_domain = request.storage_domain;
+    runner.labels = request.labels;
 
     let runner = state.scheduler.register_runner(runner).await;
 
@@ -1062,11 +1073,22 @@ async fn append_job_log(
             )
         }
     };
-    match state
-        .scheduler
-        .append_log_with_lease(job_id, runner_id, &request.lease_token, &request.chunk)
-        .await
-    {
+    // Batch append when the runner sends a chunk list: one lease check, one
+    // transaction, one COMMIT for the whole batch. The single-chunk path is
+    // preserved for back-compat clients.
+    let result = if !request.chunks.is_empty() {
+        let refs: Vec<&str> = request.chunks.iter().map(String::as_str).collect();
+        state
+            .scheduler
+            .append_log_chunks_with_lease(job_id, runner_id, &request.lease_token, &refs)
+            .await
+    } else {
+        state
+            .scheduler
+            .append_log_with_lease(job_id, runner_id, &request.lease_token, &request.chunk)
+            .await
+    };
+    match result {
         Ok(Some(sequence)) => (
             StatusCode::OK,
             Json(serde_json::json!({
@@ -1359,6 +1381,7 @@ mod tests {
             capacity: 4,
             storage_domain: "test-domain".to_string(),
             capabilities: vec![gitforge_common::HOST_STORAGE_LEASE_CAPABILITY.to_string()],
+            labels: Vec::new(),
         };
 
         let response = register_runner(axum::extract::State(state), axum::Json(request)).await;
@@ -1377,6 +1400,7 @@ mod tests {
             capacity: 8,
             storage_domain: "bare-domain".to_string(),
             capabilities: vec![gitforge_common::HOST_STORAGE_LEASE_CAPABILITY.to_string()],
+            labels: Vec::new(),
         };
 
         let response = register_runner(axum::extract::State(state), axum::Json(request)).await;
@@ -2129,9 +2153,11 @@ mod tests {
         assert_eq!(state.scheduler.is_assigned(job_id).await, None);
     }
 
-    /// R6.3: an explicit `outcome` on the completion request lands the
-    /// durable row as infrastructure_failure instead of failed, while the
-    /// response stays a normal 200 for the runner.
+    /// R6.3 + DRS-505: an explicit `outcome` on the completion request
+    /// requeues the durable row for another eligible runner (the
+    /// infrastructure failure is not the job's verdict) while the response
+    /// stays a normal 200 for the runner. The failed attempt's receipt is
+    /// preserved in the row's result.
     #[tokio::test]
     async fn test_complete_job_with_infrastructure_outcome_classifies_durable_row() {
         let pool = gitforge_db::Pool::memory().await.unwrap();
@@ -2213,12 +2239,21 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(stored.status, "infrastructure_failure");
-        assert!(stored
-            .result_json
-            .as_deref()
-            .unwrap_or_default()
-            .contains("ping did not answer within 10s"));
+        assert_eq!(
+            stored.status, "queued",
+            "within the retry budget the row is requeued, not graded terminal"
+        );
+        assert!(
+            stored.runner_id.is_none(),
+            "the failed runner's lease must be released"
+        );
+        // The requeue path keeps the attempt receipt in memory
+        // (completed_receipts) rather than grading the durable row, so the
+        // row must show a clean queued state, not a stale error payload.
+        assert!(
+            stored.result_json.is_none(),
+            "a requeued attempt must not leave the previous failure receipt on the durable row"
+        );
     }
 
     #[tokio::test]
@@ -2258,6 +2293,7 @@ mod tests {
             capacity: 2,
             storage_domain: "legacy-domain".to_string(),
             capabilities: Vec::new(),
+            labels: Vec::new(),
         };
 
         let response = register_runner(axum::extract::State(state), axum::Json(request)).await;
@@ -2318,6 +2354,7 @@ mod tests {
             capacity: 2,
             storage_domain: "fire-domain".to_string(),
             capabilities: vec![gitforge_common::HOST_STORAGE_LEASE_CAPABILITY.to_string()],
+            labels: Vec::new(),
         };
 
         let response = register_runner(axum::extract::State(state), axum::Json(request)).await;

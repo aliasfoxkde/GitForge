@@ -64,6 +64,11 @@ pub struct Runner {
     /// Monotonic generation for the current pause/drain handshake.
     #[serde(default)]
     pub pause_generation: i64,
+    /// Capabilities this runner advertises (e.g. "gpu", "arm64"). A job that
+    /// declares `runs_on` requirements is only placed on runners whose
+    /// labels cover every requirement.
+    #[serde(default)]
+    pub labels: Vec<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -80,6 +85,7 @@ impl Runner {
             storage_domain: default_storage_domain(),
             paused: false,
             pause_generation: 0,
+            labels: Vec::new(),
             created_at: Utc::now(),
         }
     }

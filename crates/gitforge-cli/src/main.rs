@@ -230,6 +230,12 @@ enum Commands {
         /// Deregister a runner
         #[arg(long)]
         deregister: Option<String>,
+        /// Pause a runner's scheduling
+        #[arg(long)]
+        pause: Option<String>,
+        /// Resume a paused runner's scheduling
+        #[arg(long)]
+        resume: Option<String>,
     },
     /// Cloud sync operations
     Sync {
@@ -477,6 +483,10 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
 
                         // Save token to config
                         let mut config = config.clone();
+                        // An explicit --server used for login must become the
+                        // configured endpoint too, or later commands silently
+                        // fall back to the previous server URL.
+                        config.server_url = server.clone();
                         config.token = Some(response.token);
                         config.token_expires_at = Some(
                             (chrono::Utc::now() + chrono::Duration::seconds(response.expires_in))
@@ -960,6 +970,8 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             register,
             capacity,
             deregister,
+            pause,
+            resume,
         } => {
             let api_client = GitForgeClient::new(&server, token.clone());
 
@@ -1010,6 +1022,26 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             } else if let Some(id) = deregister {
                 match api_client.retire_runner(id).await {
                     Ok(()) => println!("✅ Runner {id} retired (audit record preserved)"),
+                    Err(e) => println!("❌ {e}"),
+                }
+            } else if let Some(id) = pause {
+                match api_client.set_runner_paused(id, true).await {
+                    Ok(result) => {
+                        println!(
+                            "✅ Runner {id} paused (pause_generation {})",
+                            result["pause_generation"].as_i64().unwrap_or(0)
+                        )
+                    }
+                    Err(e) => println!("❌ {e}"),
+                }
+            } else if let Some(id) = resume {
+                match api_client.set_runner_paused(id, false).await {
+                    Ok(result) => {
+                        println!(
+                            "✅ Runner {id} resumed (pause_generation {})",
+                            result["pause_generation"].as_i64().unwrap_or(0)
+                        )
+                    }
                     Err(e) => println!("❌ {e}"),
                 }
             } else if let Some(cap) = capacity {
@@ -1644,6 +1676,8 @@ mod tests {
             register: None,
             capacity: None,
             deregister: None,
+            pause: None,
+            resume: None,
         });
         assert!(run_cli(cli).await.is_ok());
     }
@@ -1901,6 +1935,8 @@ mod tests {
             register: None,
             capacity: None,
             deregister: None,
+            pause: None,
+            resume: None,
         });
         assert!(run_cli(cli).await.is_ok());
     }
@@ -1913,6 +1949,8 @@ mod tests {
             register: Some("new-runner".to_string()),
             capacity: None,
             deregister: None,
+            pause: None,
+            resume: None,
         });
         assert!(run_cli(cli).await.is_ok());
     }
@@ -1925,6 +1963,8 @@ mod tests {
             register: None,
             capacity: None,
             deregister: Some("runner-123".to_string()),
+            pause: None,
+            resume: None,
         });
         assert!(run_cli(cli).await.is_ok());
     }
@@ -1937,6 +1977,8 @@ mod tests {
             register: None,
             capacity: Some(4),
             deregister: None,
+            pause: None,
+            resume: None,
         });
         assert!(run_cli(cli).await.is_ok());
     }

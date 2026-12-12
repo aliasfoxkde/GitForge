@@ -94,6 +94,7 @@ struct WebhookJobPlan {
     commands: Vec<String>,
     working_dir: Option<String>,
     timeout_secs: u64,
+    runs_on: Vec<String>,
 }
 
 /// Validate the stored pipeline definition and derive the durable entry-job
@@ -130,6 +131,7 @@ fn derive_webhook_job_plan(
             .iter()
             .find_map(|step| step.working_directory.clone()),
         timeout_secs,
+        runs_on: job_definition.runs_on.clone(),
     })
 }
 
@@ -244,7 +246,7 @@ async fn trigger_pipeline(
             StatusCode::BAD_REQUEST,
             Json(WebhookTriggerResponse {
                 success: false,
-                message: format!("Invalid payload: {}", e),
+                message: format!("Invalid payload: {e}"),
                 pipeline_id: None,
             }),
         )
@@ -580,6 +582,7 @@ async fn trigger_pipeline(
                     job.image = job_plan.image.clone();
                     job.working_dir = working_dir.clone();
                     job.timeout_secs = job_plan.timeout_secs;
+                    job.runs_on = job_plan.runs_on.clone();
                     job.status = JobStatus::Queued.as_str().to_string();
                     if let Err(error) = JobQueries::create(&pool, &job).await {
                         let _ =

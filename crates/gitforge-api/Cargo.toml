@@ -9,7 +9,6 @@ license.workspace = true
 gitforge-common = { path = "../gitforge-common" }
 gitforge-core = { path = "../gitforge-core" }
 gitforge-db = { path = "../gitforge-db" }
-gitforge-events = { path = "../gitforge-events" }
 gitforge-ci = { path = "../gitforge-ci" }
 gitforge-scheduler = { path = "../gitforge-scheduler" }
 gitforge-storage = { path = "../gitforge-storage" }
@@ -28,6 +27,7 @@ tower = { workspace = true }
 tower-http = { version = "0.7", features = ["cors", "trace"] }
 async-trait = { workspace = true }
 jsonwebtoken = { workspace = true }
+base64 = { workspace = true }
 bcrypt = { workspace = true }
 reqwest = { workspace = true }
 # OpenSSH public key parsing/fingerprinting for the per-user SSH key

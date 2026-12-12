@@ -31,15 +31,39 @@
 # local symlink. The "remote" in the name refers to the instance being cut
 # over (a second deployment), not the invocation site.
 #
+# Drain window:
+#   --drain-timeout <seconds>  Give up waiting for zero in-flight jobs after
+#                               this many seconds and continue. Unset (the
+#                               default) waits forever. A fleet whose queues
+#                               never fall silent has no idle window at any
+#                               poll granularity, so an unbounded drain turns
+#                               the cutover into an unreachable state: the
+#                               operator holds a verified bundle and a
+#                               release that never lands. Continuing after
+#                               the window expires is the documented race
+#                               above - the drain is an optimization, not a
+#                               correctness gate - and the expiry is stated
+#                               in the cutover log so the residual risk is
+#                               on the record.
+#   --drain-interval <seconds>  Seconds between in-flight polls (default 5).
+#                               A shorter interval samples the gap between one
+#                               job finishing and the next being assigned
+#                               more finely, which is where the window
+#                               actually opens.
+#
 # Usage:
 #   scripts/gitforge-remote-cutover --units user \
 #       --db <path/to/gitforge.db> \
 #       --bundle <staged releases/<release-id>> \
-#       --link <gitforge-current symlink path> [--dry-run]
+#       --link <gitforge-current symlink path> [--dry-run] \
+#       [--drain-timeout <seconds>] [--drain-interval <seconds>]
 set -u -o pipefail
 
 usage() {
-    sed -n '2,40p' "$0"
+    # The header comment block, minus the blank line that ends it. The
+    # printed range used to be a fixed line count, which silently truncated
+    # the options list as soon as the header grew.
+    sed -n '2,/^[^#]/p' "$0" | sed '$d'
     exit 0
 }
 
@@ -48,6 +72,8 @@ db_path=""
 bundle_dir=""
 link_path=""
 dry_run=0
+drain_timeout_secs=""
+drain_interval_secs=5
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --units) units_profile="${2:-}"; shift 2 ;;
@@ -55,6 +81,8 @@ while [[ $# -gt 0 ]]; do
         --bundle) bundle_dir="${2:-}"; shift 2 ;;
         --link) link_path="${2:-}"; shift 2 ;;
         --dry-run) dry_run=1; shift ;;
+        --drain-timeout) drain_timeout_secs="${2:-}"; shift 2 ;;
+        --drain-interval) drain_interval_secs="${2:-}"; shift 2 ;;
         -h|--help) usage ;;
         *) printf 'unknown option: %s\n' "$1" >&2; exit 64 ;;
     esac
@@ -67,6 +95,14 @@ die() { printf 'cutover: %s\n' "$1" >&2; exit 1; }
 [[ -n "$db_path" ]] || die "--db is required"
 [[ -n "$bundle_dir" ]] || die "--bundle is required"
 [[ -n "$link_path" ]] || die "--link is required"
+if ! [[ "$drain_interval_secs" =~ ^[0-9]+$ ]] || ! [[ "$drain_interval_secs" -ge 1 ]]; then
+    die "--drain-interval must be a positive integer of seconds: '$drain_interval_secs'"
+fi
+if [[ -n "$drain_timeout_secs" ]]; then
+    if ! [[ "$drain_timeout_secs" =~ ^[0-9]+$ ]] || ! [[ "$drain_timeout_secs" -ge 1 ]]; then
+        die "--drain-timeout must be a positive integer of seconds: '$drain_timeout_secs'"
+    fi
+fi
 
 case "$units_profile" in
     user)
@@ -179,6 +215,11 @@ busy_script="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/gitforge-releas
 [[ -x "$busy_script" ]] || die "the busy-gate helper is missing: $busy_script"
 drain_stderr="$(mktemp)"
 trap 'rm -f "$drain_stderr"' EXIT
+drain_deadline=""
+if [[ -n "$drain_timeout_secs" ]]; then
+    drain_deadline=$(( $(date +%s) + drain_timeout_secs ))
+    say "drain window: ${drain_timeout_secs}s, polling every ${drain_interval_secs}s"
+fi
 while true; do
     if ! inflight=$(GITFORGE_RELEASE_DB="$db_path" "$busy_script" 2>"$drain_stderr"); then
         # An unreadable DB must not spin forever — fail loudly instead.
@@ -191,8 +232,13 @@ while true; do
         say "$(date +%H:%M:%S) drained; cutting over"
         break
     fi
+    if [[ -n "$drain_deadline" ]] && (( $(date +%s) >= drain_deadline )); then
+        say "$(date +%H:%M:%S) drain window of ${drain_timeout_secs}s expired with in-flight=${inflight}; continuing"
+        say "the drain is an optimization, not a correctness gate: a job already executing on a runner can lose its completion report while ci is down, and the fence reaps and retries it"
+        break
+    fi
     say "$(date +%H:%M:%S) in-flight=${inflight}; waiting"
-    sleep 5
+    sleep "$drain_interval_secs"
 done
 
 # --- 2. Stop schedulers first, then stateless -------------------------------

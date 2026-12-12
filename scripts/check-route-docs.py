@@ -5,8 +5,8 @@ Cross-checks three surfaces that hand-maintenance lets drift apart:
 
   1. Routes declared in the axum routers (`.route("/path", get(..)..)`)
      under crates/gitforge-api/src/ — the served truth.
-  2. Paths in the hand-written OpenAPI spec (crates/gitforge-api/src/
-     openapi.rs "paths" object) — the machine-readable contract.
+  2. Paths in the hand-written OpenAPI spec (crates/gitforge-api/
+     openapi.json "paths" object) — the machine-readable contract.
   3. Endpoints documented in docs/API.md — the human contract.
 
 A route that exists in (1) but not in (2)/(3) is undocumented surface;
@@ -49,7 +49,7 @@ from pathlib import Path
 # (scripts/.. in a source tree).
 REPO = Path(os.environ.get("GITFORGE_REPO_ROOT", Path(__file__).resolve().parent.parent))
 SRC_ROOT = REPO / "crates" / "gitforge-api" / "src"
-OPENAPI_RS = SRC_ROOT / "openapi.rs"
+OPENAPI_JSON = SRC_ROOT.parent / "openapi.json"
 API_MD = REPO / "docs" / "API.md"
 
 # Peer services: routers outside the API gateway whose endpoints may also
@@ -68,12 +68,18 @@ DOC_LINE = re.compile(r"^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE)\s+(/\S+?
 DOC_INLINE = re.compile(r"`(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE)\s+(/[^`\s]+)`")
 METHOD_WORD = re.compile(r"[.(]" + METHODS + r"\(")
 
-# Meta-endpoints that serve the API's own documentation (swagger UI and
-# the spec JSON). docs/API.md references them as URLs in its
-# "Interactive Documentation" section, not as METHOD-endpoint entries,
+# Endpoints that serve non-JSON content and so live outside the OpenAPI
+# contract: the swagger UI + spec JSON the API serves about itself, the HTML
+# dashboard page, and the Prometheus text/plain scrape. docs/API.md
+# references them under their own sections, not as METHOD-endpoint entries,
 # and an OpenAPI spec does not document its own delivery endpoint.
-# Excluded so the comparison stays on the REST surface itself.
-META_ROUTES = {"/swagger-ui", "/api-docs/openapi.json"}
+# Excluded so the comparison stays on the JSON REST surface itself.
+META_ROUTES = {
+    "/swagger-ui",
+    "/api-docs/openapi.json",
+    "/dashboard",
+    "/metrics",
+}
 
 
 # --- lexer (shared with unwrap-production-count.py) ---------------------
@@ -271,22 +277,24 @@ def extract_routes_from(roots: list[Path]) -> dict[str, set[str]]:
 
 
 def extract_openapi_paths() -> set[str]:
-    src = blank_comments(OPENAPI_RS.read_text())
-    m = re.search(r'"paths"\s*:\s*\{', src)
-    if not m:
+    import json
+
+    try:
+        spec = json.loads(OPENAPI_JSON.read_text())
+    except Exception:
         return set()
-    end = group_span(src, m.end() - 1)
-    body = src[m.end():end]
-    # A path key opens directly into a method object ("/x": { "get": ...
-    # ); requiring that method object is what keeps nested keys like
-    # "parameters"/"responses" from matching.
-    keys = re.findall(
-        r'"(/[^"]*)"\s*:\s*\{\s*"(?:'
-        + METHODS
-        + r")\"\s*:\s*\{",
-        body,
-    )
-    return {norm(k) for k in keys}
+    paths = spec.get("paths")
+    if not isinstance(paths, dict):
+        return set()
+    out: set[str] = set()
+    for key, methods in paths.items():
+        if not isinstance(methods, dict):
+            continue
+        # Only a plain {method: ...} mapping counts as a documented path;
+        # a nested object with no method key is a parse artifact.
+        if any(m in methods for m in ("get", "post", "put", "patch", "delete", "head", "options", "trace")):
+            out.add(norm(str(key)))
+    return out
 
 
 def extract_doc_endpoints() -> set[str]:

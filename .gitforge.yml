@@ -40,6 +40,10 @@
 #   registry cache baked in for offline builds).
 #   Tag 15 was built on Fedora from this branch's Cargo.lock after the
 #   prior tag failed offline on the newly locked libc 0.2.191 crate.
+#   Tag 18 was built on Fedora from this branch's Cargo.lock and the
+#   refreshed fuzz/Cargo.lock: the sqlx 0.9.1 bump and the stale fuzz
+#   lockfile both left tag 16 unable to resolve its own dependencies
+#   offline, so every cargo job on tag 16 failed in seconds.
 #   Rebuild and bump the tag whenever Cargo.lock changes or the baked
 #   tooling changes — a stale cache fails every cargo job in seconds with
 #   "candidate versions found which didn't match" (v11 baked the
@@ -74,7 +78,7 @@ trigger_on:
 environment: {}
 jobs:
   - name: detect-changes
-    image: dsc-ci-rust:16
+    image: dsc-ci-rust:18
     steps:
       - name: Enumerate changed files and classify
         # Populates CI_CHANGE_* vars used by downstream skip_if conditions.
@@ -83,7 +87,7 @@ jobs:
     timeout: 5m
 
   - name: lint
-    image: dsc-ci-rust:16
+    image: dsc-ci-rust:18
     needs: [detect-changes]
     steps:
       - name: Shellcheck (including extensionless ops scripts)
@@ -115,6 +119,15 @@ jobs:
         # not enumerate at all - so this selftest pins the instance-aware
         # detection against a stubbed systemctl.
         run: bash tests/remote-cutover-unit-detection-selftest.sh
+      - name: Cutover drain-window selftest
+        # The drain gate waits for zero in-flight jobs before the release
+        # flips. A fleet whose queues never fall silent has no idle window
+        # at any poll granularity, and the unbounded drain turns the
+        # cutover into an unreachable state: a verified bundle that never
+        # lands. The window makes that state reachable, and the expiry has
+        # to stay in the log - the drain is an optimization, not a
+        # correctness gate, and the residual race has to be on the record.
+        run: bash tests/remote-cutover-drain-window-selftest.sh
       - name: Release restart-plan selftest (masked units excluded)
         # The release channel restarts a hardcoded unit list. A unit
         # masked on this host is a retired component - restarting it made
@@ -134,8 +147,15 @@ jobs:
     timeout: 10m
 
   - name: fmt
-    image: dsc-ci-rust:16
+    image: dsc-ci-rust:18
     needs: [lint]
+    # Capability matching, exercised on the canonical pipeline: this job is
+    # only schedulable on a runner whose advertised labels cover both
+    # requirements. The runner agent reports GITFORGE_RUNNER_LABELS
+    # ("fedora,docker" on the Fedora host), and the scheduler defers a job
+    # whose requirements are unmet instead of assigning it to a runner that
+    # cannot satisfy them.
+    runs_on: [fedora, docker]
 
     steps:
       - name: Check formatting
@@ -152,7 +172,7 @@ jobs:
     timeout: 15m
 
   - name: clippy
-    image: dsc-ci-rust:16
+    image: dsc-ci-rust:18
     needs: [fmt]
     cache:
       # Compiled-artifact cache: the runner bind-mounts a host directory
@@ -177,7 +197,7 @@ jobs:
     timeout: 60m
 
   - name: test
-    image: dsc-ci-rust:16
+    image: dsc-ci-rust:18
     needs: [clippy]
     cache:
       # Compiled-artifact cache: the runner bind-mounts a host directory
@@ -211,7 +231,7 @@ jobs:
     timeout: 90m
 
   - name: docker-integration
-    image: dsc-ci-rust:16
+    image: dsc-ci-rust:18
     needs: [test]
     cache:
       # Compiled-artifact cache: the runner bind-mounts a host directory
@@ -261,7 +281,7 @@ jobs:
     timeout: 30m
 
   - name: coverage
-    image: dsc-ci-rust:16
+    image: dsc-ci-rust:18
     needs: [docker-integration]
     cache:
       # Compiled-artifact cache: the runner bind-mounts a host directory
@@ -270,6 +290,23 @@ jobs:
       source: "{cache_root}/cargo/{image}"
       mount_path: /cargo-target
     skip_if: '[[ "$CI_CHANGE_INCLUDE_CODE" == "1" || "$CI_CHANGE_INCLUDE_CRATES" == "1" || "$CI_CHANGE_INCLUDE_TESTS" == "1" ]]'
+    env:
+      # The daemon socket, exactly as the docker-integration job mounts it.
+      # The coverage gate has to measure the workspace the pipeline
+      # actually runs: the runner agent's sandbox path and the sandbox's
+      # own container lifecycle are gated on a reachable daemon
+      # (`docker_daemon_available()` in gitforge-runner, `connect_required`
+      # in the agent), so a coverage container WITHOUT the socket skipped
+      # those tests and reported ~600 covered lines missing that the rest
+      # of the pipeline exercises. The gate was therefore measuring a
+      # smaller workspace than the one that ships.
+      DOCKER_HOST: unix:///var/run/docker.sock
+    volumes:
+      # Read-only: the mount grants the daemon API, which is already
+      # host-root-equivalent, and the socket file itself needs no writes.
+      - source: "{docker_socket}"
+        destination: /var/run/docker.sock
+        read_only: true
     steps:
       - name: Line coverage gate (fail 82, warn 84)
         # Thresholds are calibrated AGAINST THE SANDBOX the job runs in:
@@ -280,27 +317,40 @@ jobs:
         # GitForge API on localhost, the docker socket, host git config)
         # let integration tests exercise real paths and inflate the
         # number by ~4.8pp. A gate must be measured where it runs.
+        #
+        # "Where it runs" is the whole point, and this job's environment
+        # used to be NARROWER than the pipeline's: the coverage container
+        # had no daemon socket and ran without `--include-ignored`, so
+        # every docker-gated test skipped itself and the gate reported
+        # ~1000 covered lines missing that the docker-integration job
+        # exercises in the very same pipeline. The same tree measured
+        # 81.05% that way (run 66579efc, head 63743a37) — a measurement
+        # blind spot, not a coverage regression. The daemon socket and the
+        # ignored tests are therefore part of the measurement, and the
+        # thresholds themselves are unchanged.
+        #
         # Hard gate 82 (0.8pp below the measured floor), advisory target
         # 84 to grow into. llvm-cov re-runs the test suite instrumented,
         # so it inherits the bounded test parallelism the test job
         # documents. Steps run under sh (dash): no pipefail, and a `tee`
-        # pipeline would hide the gate's exit code, so the run is
-        # captured through an if-redirect and printed afterwards.
+        # pipeline would hide the exit code, so the run is captured into
+        # a file and its exit code is kept SEPARATE from the threshold
+        # verdict — a failing test and a failing threshold are different
+        # failures and must not be reported as one number.
         #
         # The runner caps the captured step log at 64 KB (the OLDEST
         # bytes are dropped and a truncation marker is prepended — F30),
         # and llvm-cov's compile+test chatter alone exceeds that. This
         # step never relies on the cap: all llvm-cov output is
         # redirected into a temp file inside the container, so the
-        # captured step output is only the few verdict lines echoed
-        # here, and they always survive intact.
+        # captured step output is only the verdict lines and the per-file
+        # table echoed here, and they always survive intact.
         run: |
           summary=$(mktemp)
-          if cargo llvm-cov --workspace --all-targets --summary-only \
-               --fail-under-lines 82 -- --test-threads=2 >"$summary" 2>&1
-          then gate=ok
-          else gate=fail
-          fi
+          test_rc=0
+          cargo llvm-cov --workspace --all-targets --summary-only \
+               -- --test-threads=2 --include-ignored >"$summary" 2>&1 \
+            || test_rc=$?
           pct=$(awk '$1=="TOTAL" {gsub(/%/,"",$10); print $10; exit}' "$summary")
           if [ -n "$pct" ]; then
             echo "line coverage: ${pct}%"
@@ -309,7 +359,19 @@ jobs:
             tail -40 "$summary"
             exit 1
           fi
-          if [ "$gate" = fail ]; then
+          # Per-file table. The verdict is one number; the table says
+          # WHICH files carry the gap, so a gate failure names its own
+          # cause instead of leaving the next reader to re-derive it.
+          # ~25 KB, printed before the verdict lines so the 64 KB cap
+          # (which drops the OLDEST bytes) keeps it.
+          echo "per-file line coverage:"
+          grep -E '^[A-Za-z0-9_./-]+\.rs +[0-9]' "$summary" || true
+          if [ "$test_rc" -ne 0 ]; then
+            echo "FAIL: the instrumented test run itself failed (exit $test_rc); capture tail follows"
+            tail -40 "$summary"
+            exit 1
+          fi
+          if awk "BEGIN{exit !($pct < 82.0)}"; then
             echo "FAIL: line coverage ${pct}% is below the 82% hard gate; capture tail follows"
             tail -40 "$summary"
             exit 1
@@ -322,7 +384,7 @@ jobs:
     timeout: 90m
 
   - name: fuzz
-    image: dsc-ci-rust:16
+    image: dsc-ci-rust:18
     needs: [coverage]
     skip_if: '[[ "$CI_CHANGE_INCLUDE_CODE" == "1" || "$CI_CHANGE_INCLUDE_CRATES" == "1" ]]'
     steps:
@@ -357,7 +419,7 @@ jobs:
   - name: release-contract
     # The CI image already ships python3; reusing it avoids a second
     # image pull per run.
-    image: dsc-ci-rust:16
+    image: dsc-ci-rust:18
     needs: [coverage]
     steps:
       - name: Verify release bundle contract

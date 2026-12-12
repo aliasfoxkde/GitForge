@@ -62,6 +62,16 @@ pub struct RunnerConfig {
     /// Defaults to `false`: a runner that cannot register exits instead of
     /// appearing healthy while it can never receive scheduler jobs.
     pub allow_standalone: bool,
+    /// Admission features this runner enforces locally. The scheduler
+    /// refuses a registration that does not advertise the host-storage-lease
+    /// capability, so the default carries it.
+    pub capabilities: Vec<String>,
+    /// Workload-surface labels advertised for `runs_on` matching
+    /// (DRS-505). Empty means the runner advertises no special workload
+    /// surface and matches only jobs that require nothing.
+    pub labels: Vec<String>,
+    /// Shared host/storage identity used for same-domain admission.
+    pub storage_domain: String,
 }
 
 /// Upper bound for the exponential registration backoff.
@@ -126,6 +136,9 @@ impl Default for RunnerConfig {
             register_attempts: 6,
             register_backoff_secs: 1,
             allow_standalone: false,
+            capabilities: vec![gitforge_common::HOST_STORAGE_LEASE_CAPABILITY.to_string()],
+            labels: Vec::new(),
+            storage_domain: "default".to_string(),
         }
     }
 }
@@ -139,6 +152,9 @@ impl RunnerConfig {
     /// - `GITFORGE_SCHEDULER_URL` (required)
     /// - `GITFORGE_RUNNER_NAME` (optional, default: `"runner"`)
     /// - `GITFORGE_RUNNER_CAPACITY` (optional, default: `2`)
+    /// - `GITFORGE_RUNNER_LABELS` (optional, comma-separated workload-surface
+    ///   labels advertised for `runs_on` matching; default: none)
+    /// - `GITFORGE_STORAGE_DOMAIN` (optional, default: `"default"`)
     /// - `GITFORGE_HEARTBEAT_INTERVAL` (optional, default: `30`)
     /// - `GITFORGE_JOB_HEARTBEAT_INTERVAL` (optional, default: `15`)
     /// - `GITFORGE_FETCH_INTERVAL` (optional, default: `5`)
@@ -167,6 +183,8 @@ impl RunnerConfig {
         let mut register_attempts: Option<u32> = None;
         let mut register_backoff_secs: Option<u64> = None;
         let mut allow_standalone: Option<bool> = None;
+        let mut labels: Option<Vec<String>> = None;
+        let mut storage_domain: Option<String> = None;
 
         for (key, value) in iter {
             let key = key.as_ref();
@@ -182,6 +200,24 @@ impl RunnerConfig {
                     let v = value.trim();
                     if !v.is_empty() {
                         name = Some(v.to_string());
+                    }
+                }
+                "GITFORGE_RUNNER_LABELS" => {
+                    let v = value.trim();
+                    if !v.is_empty() {
+                        labels = Some(
+                            v.split(',')
+                                .map(str::trim)
+                                .filter(|item| !item.is_empty())
+                                .map(str::to_string)
+                                .collect(),
+                        );
+                    }
+                }
+                "GITFORGE_STORAGE_DOMAIN" => {
+                    let v = value.trim();
+                    if !v.is_empty() {
+                        storage_domain = Some(v.to_string());
                     }
                 }
                 "GITFORGE_RUNNER_CAPACITY" => {
@@ -331,6 +367,9 @@ impl RunnerConfig {
             register_attempts: register_attempts.unwrap_or(6),
             register_backoff_secs: register_backoff_secs.unwrap_or(1),
             allow_standalone: allow_standalone.unwrap_or(false),
+            capabilities: vec![gitforge_common::HOST_STORAGE_LEASE_CAPABILITY.to_string()],
+            labels: labels.unwrap_or_default(),
+            storage_domain: storage_domain.unwrap_or_else(|| "default".to_string()),
         })
     }
 
@@ -343,6 +382,10 @@ impl RunnerConfig {
     /// **Optional** (safe defaults when absent):
     /// - `GITFORGE_RUNNER_NAME`        — runner display name (default: `"runner"`)
     /// - `GITFORGE_RUNNER_CAPACITY`   — concurrent job slots (default: `2`)
+    /// - `GITFORGE_RUNNER_LABELS`     — comma-separated workload-surface labels
+    ///   advertised for `runs_on` matching (default: none)
+    /// - `GITFORGE_STORAGE_DOMAIN`     — shared host/storage identity used for
+    ///   same-domain admission (default: `default`)
     /// - `GITFORGE_HEARTBEAT_INTERVAL` — heartbeat seconds (default: `30`)
     /// - `GITFORGE_FETCH_INTERVAL`    — job-poll seconds (default: `5`)
     ///
@@ -437,6 +480,44 @@ mod config_tests {
         )]))
         .unwrap();
         assert!(cfg.registration_token.is_none());
+    }
+
+    /// The scheduler refuses a registration that does not advertise the
+    /// host-storage-lease capability, so the agent always offers it.
+    #[test]
+    fn test_registration_advertises_storage_lease_capability() {
+        let cfg = RunnerConfig::parse_from_iter(env([(
+            "GITFORGE_SCHEDULER_URL",
+            Some("http://ci:42781"),
+        )]))
+        .unwrap();
+        assert!(cfg
+            .capabilities
+            .iter()
+            .any(|capability| capability == gitforge_common::HOST_STORAGE_LEASE_CAPABILITY));
+    }
+
+    /// Workload-surface labels (DRS-505) and the storage domain come from
+    /// the environment; an unset label list means the runner advertises no
+    /// special workload surface.
+    #[test]
+    fn test_parse_labels_and_storage_domain() {
+        let cfg = RunnerConfig::parse_from_iter(env([
+            ("GITFORGE_SCHEDULER_URL", Some("http://ci:42781")),
+            ("GITFORGE_RUNNER_LABELS", Some("gpu, arm64 ,")),
+            ("GITFORGE_STORAGE_DOMAIN", Some("fedora-nvme")),
+        ]))
+        .unwrap();
+        assert_eq!(cfg.labels, vec!["gpu".to_string(), "arm64".to_string()]);
+        assert_eq!(cfg.storage_domain, "fedora-nvme");
+
+        let cfg = RunnerConfig::parse_from_iter(env([(
+            "GITFORGE_SCHEDULER_URL",
+            Some("http://ci:42781"),
+        )]))
+        .unwrap();
+        assert!(cfg.labels.is_empty());
+        assert_eq!(cfg.storage_domain, "default");
     }
 
     // ── Optional fields absent → defaults ───────────────────────────────────
@@ -848,6 +929,12 @@ pub struct JobAssignment {
     /// from a pre-fault scheduler still decode.
     #[serde(default)]
     pub fault: Option<gitforge_common::Fault>,
+    /// The lease the scheduler minted for this job. The scheduler requires
+    /// it back on the claim request, so it has to survive the assignment
+    /// decode. Defaults to `None` so assignments from a pre-lease scheduler
+    /// still decode; the claim then falls back to the legacy body.
+    #[serde(default)]
+    pub lease_token: Option<String>,
 }
 
 fn default_job_timeout_secs() -> u64 {
@@ -926,6 +1013,9 @@ impl RunnerAgent {
             "name": runner.name,
             "type": runner.runner_type,
             "capacity": runner.capacity,
+            "capabilities": self.config.capabilities,
+            "labels": self.config.labels,
+            "storage_domain": self.config.storage_domain,
         });
 
         let attempts = self.config.register_attempts.max(1);
@@ -1169,6 +1259,7 @@ impl RunnerAgent {
                                         &job.job_id,
                                         fetch_runner_id,
                                         fetch_token.as_deref(),
+                                        job.lease_token.as_deref(),
                                     )
                                     .await
                                     else {
@@ -1414,11 +1505,17 @@ impl RunnerAgent {
         job_id: &str,
         runner_id: RunnerId,
         scheduler_token: Option<&str>,
+        lease_token: Option<&str>,
     ) -> Option<String> {
         let url = format!("{scheduler_url}/jobs/{job_id}/claim");
-        let mut request = client
-            .post(url)
-            .json(&serde_json::json!({"runner_id": runner_id.to_string()}));
+        // The scheduler compares the claimed lease against the one it
+        // minted for the job. A scheduler that predates the lease contract
+        // issues no lease, and the claim falls back to the legacy body.
+        let mut body = serde_json::json!({"runner_id": runner_id.to_string()});
+        if let Some(lease) = lease_token {
+            body["lease_token"] = serde_json::Value::String(lease.to_owned());
+        }
+        let mut request = client.post(url).json(&body);
         if let Some(token) = scheduler_token {
             request = request.bearer_auth(token);
         }
@@ -2532,20 +2629,30 @@ async fn report_log_chunks(
         if !result.stderr.is_empty() {
             output.push_str(&format!("[step {index} stderr]\n{}\n", result.stderr));
         }
-        for chunk in utf8_chunks(&output, 60 * 1024) {
-            let mut request = protocol.client.post(&endpoint).json(&serde_json::json!({
-                "contract_version": "harness.job.v1",
-                "runner_id": protocol.runner_id.to_string(),
-                "lease_token": protocol.lease_token,
-                "chunk": chunk,
-            }));
-            if let Some(token) = protocol.scheduler_token {
-                request = request.bearer_auth(token);
-            }
-            let response = request.send().await?;
-            if !response.status().is_success() {
-                anyhow::bail!("scheduler rejected log append: {}", response.status());
-            }
+        // One HTTP request per step: the runner batches every chunk of the
+        // step into a single `chunks` payload, so the scheduler performs one
+        // lease check + one transaction for the whole step instead of one
+        // per ~60KB chunk.
+        let chunks: Vec<String> = utf8_chunks(&output, 60 * 1024)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        if chunks.is_empty() {
+            continue;
+        }
+        let mut request = protocol.client.post(&endpoint).json(&serde_json::json!({
+            "contract_version": "harness.job.v1",
+            "runner_id": protocol.runner_id.to_string(),
+            "lease_token": protocol.lease_token,
+            "chunk": "",
+            "chunks": chunks,
+        }));
+        if let Some(token) = protocol.scheduler_token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await?;
+        if !response.status().is_success() {
+            anyhow::bail!("scheduler rejected log append: {}", response.status());
         }
     }
     Ok(())
@@ -3066,6 +3173,9 @@ mod tests {
             register_backoff_secs: 2,
             allow_standalone: false,
             job_heartbeat_interval_secs: 15,
+            capabilities: vec![gitforge_common::HOST_STORAGE_LEASE_CAPABILITY.to_string()],
+            labels: Vec::new(),
+            storage_domain: "default".to_string(),
         };
         assert_eq!(config.name, "custom-runner");
         assert_eq!(config.capacity, 5);
@@ -3088,6 +3198,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
 
         let json = serde_json::to_string(&assignment).unwrap();
@@ -3115,6 +3226,7 @@ mod tests {
                 size: None,
             }],
             fault: None,
+            lease_token: None,
         };
 
         let json = serde_json::to_string(&assignment).unwrap();
@@ -3167,6 +3279,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
         assert!(assignment.working_dir.is_none());
     }
@@ -3191,6 +3304,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
         let debug_str = format!("{assignment:?}");
         assert!(debug_str.contains("job-123"));
@@ -3225,6 +3339,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
 
         // Test JSON serialization
@@ -3253,6 +3368,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
         assert!(assignment.commands.is_empty());
         assert!(assignment.working_dir.is_none());
@@ -3277,6 +3393,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
         assert_eq!(assignment.commands.len(), 4);
     }
@@ -3332,6 +3449,9 @@ mod tests {
             register_backoff_secs: 1,
             allow_standalone: false,
             job_heartbeat_interval_secs: 15,
+            capabilities: vec![gitforge_common::HOST_STORAGE_LEASE_CAPABILITY.to_string()],
+            labels: Vec::new(),
+            storage_domain: "default".to_string(),
         };
 
         assert_eq!(config.scheduler_url, "http://example.com:8081");
@@ -3378,6 +3498,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
         let assignment2 = JobAssignment {
             job_id: "job-1".to_string(),
@@ -3390,6 +3511,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
         // JobAssignment should implement PartialEq if we add it
         // For now just verify individual field equality
@@ -3410,6 +3532,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
 
         let json = serde_json::to_string(&assignment).unwrap();
@@ -3475,6 +3598,9 @@ mod tests {
             register_backoff_secs: 1,
             allow_standalone: false,
             job_heartbeat_interval_secs: 15,
+            capabilities: vec![gitforge_common::HOST_STORAGE_LEASE_CAPABILITY.to_string()],
+            labels: Vec::new(),
+            storage_domain: "default".to_string(),
         };
         assert_eq!(config.capacity, 0);
     }
@@ -3493,6 +3619,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
         assert_eq!(assignment.commands.len(), 100);
     }
@@ -3510,6 +3637,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
         let cloned = assignment.clone();
         assert_eq!(cloned.job_id, assignment.job_id);
@@ -3529,6 +3657,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
         assert_eq!(assignment.name, "测试任务");
     }
@@ -3550,6 +3679,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
         assert_eq!(assignment.commands.len(), 3);
     }
@@ -3569,6 +3699,9 @@ mod tests {
             register_backoff_secs: 1,
             allow_standalone: false,
             job_heartbeat_interval_secs: 15,
+            capabilities: vec![gitforge_common::HOST_STORAGE_LEASE_CAPABILITY.to_string()],
+            labels: Vec::new(),
+            storage_domain: "default".to_string(),
         };
         assert!(config.scheduler_url.contains("user:pass"));
     }
@@ -3606,6 +3739,9 @@ mod tests {
             register_backoff_secs: 1,
             allow_standalone: false,
             job_heartbeat_interval_secs: 15,
+            capabilities: vec![gitforge_common::HOST_STORAGE_LEASE_CAPABILITY.to_string()],
+            labels: Vec::new(),
+            storage_domain: "default".to_string(),
         };
         let agent = RunnerAgent::new(config).await.unwrap();
         assert!(agent.runner.is_none());
@@ -3632,6 +3768,7 @@ mod tests {
             env: HashMap::new(),
             volumes: Vec::new(),
             fault: None,
+            lease_token: None,
         };
         assert!(assignment.working_dir.is_some());
     }
@@ -3826,7 +3963,7 @@ mod tests {
         let client = Client::new();
         let runner_id = RunnerId::new();
 
-        let lease = RunnerAgent::claim_job(&client, &url, "job-1", runner_id, None)
+        let lease = RunnerAgent::claim_job(&client, &url, "job-1", runner_id, None, None)
             .await
             .expect("a successful claim yields its lease token");
         assert_eq!(lease, "lease-abc");
@@ -3839,6 +3976,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_claim_job_sends_the_assignment_lease() {
+        // The scheduler rejects a claim that does not carry the lease it
+        // minted, so the lease from the assignment has to reach the body.
+        let (url, requests) =
+            spawn_recorder(|_req| (200, serde_json::json!({"lease_token": "lease-abc"}))).await;
+        let client = Client::new();
+        let runner_id = RunnerId::new();
+
+        let lease = RunnerAgent::claim_job(
+            &client,
+            &url,
+            "job-1",
+            runner_id,
+            None,
+            Some("lease-from-assignment"),
+        )
+        .await
+        .expect("a successful claim yields its lease token");
+        assert_eq!(lease, "lease-abc");
+
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        let body: serde_json::Value =
+            serde_json::from_str(&recorded[0].body).expect("the claim body is JSON");
+        assert_eq!(body["lease_token"], "lease-from-assignment");
+    }
+
+    #[test]
+    fn test_job_assignment_keeps_the_lease_token() {
+        // The pending listing carries the lease; the assignment decode has
+        // to keep it or the claim cannot succeed.
+        let assignment: JobAssignment = serde_json::from_value(serde_json::json!({
+            "job_id": "job-1",
+            "name": "lint",
+            "pipeline_run_id": "run-1",
+            "commands": ["echo hi"],
+            "lease_token": "lease-from-assignment",
+        }))
+        .expect("an assignment with a lease decodes");
+        assert_eq!(
+            assignment.lease_token.as_deref(),
+            Some("lease-from-assignment")
+        );
+    }
+
+    #[test]
+    fn test_job_assignment_without_a_lease_still_decodes() {
+        let assignment: JobAssignment = serde_json::from_value(serde_json::json!({
+            "job_id": "job-1",
+            "name": "lint",
+            "pipeline_run_id": "run-1",
+            "commands": ["echo hi"],
+        }))
+        .expect("an assignment without a lease decodes");
+        assert!(assignment.lease_token.is_none());
+    }
+
+    #[tokio::test]
     async fn test_claim_job_fails_closed_on_rejection_or_garbage() {
         let (rejecting, _) =
             spawn_recorder(|_req| (409, serde_json::json!({"error": "busy"}))).await;
@@ -3847,21 +4042,28 @@ mod tests {
         let runner_id = RunnerId::new();
 
         assert!(
-            RunnerAgent::claim_job(&client, &rejecting, "job-1", runner_id, None)
+            RunnerAgent::claim_job(&client, &rejecting, "job-1", runner_id, None, None)
                 .await
                 .is_none(),
             "a rejected claim yields no lease"
         );
         assert!(
-            RunnerAgent::claim_job(&client, &garbage, "job-1", runner_id, None)
+            RunnerAgent::claim_job(&client, &garbage, "job-1", runner_id, None, None)
                 .await
                 .is_none(),
             "a claim response without a lease token yields none"
         );
         assert!(
-            RunnerAgent::claim_job(&client, "http://localhost:99999", "job-1", runner_id, None)
-                .await
-                .is_none(),
+            RunnerAgent::claim_job(
+                &client,
+                "http://localhost:99999",
+                "job-1",
+                runner_id,
+                None,
+                None
+            )
+            .await
+            .is_none(),
             "an unreachable scheduler yields no lease"
         );
     }
@@ -3956,11 +4158,17 @@ mod tests {
             .expect("streaming accepted output succeeds");
 
         let recorded = requests.lock().unwrap();
-        assert_eq!(recorded.len(), 2, "one chunk per non-empty step output");
+        assert_eq!(
+            recorded.len(),
+            2,
+            "one batch request per non-empty step output"
+        );
         let first_parsed = json_body(&recorded[0]);
         let second_parsed = json_body(&recorded[1]);
-        let first = first_parsed["chunk"].as_str().unwrap();
-        let second = second_parsed["chunk"].as_str().unwrap();
+        let first = first_parsed["chunks"].as_array().expect("chunks array");
+        let second = second_parsed["chunks"].as_array().expect("chunks array");
+        let first: String = first.iter().filter_map(|c| c.as_str()).collect();
+        let second: String = second.iter().filter_map(|c| c.as_str()).collect();
         assert!(first.contains("[step 0 stdout]\nhello"));
         assert!(
             !first.contains("stderr"),
