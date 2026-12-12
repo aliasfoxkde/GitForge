@@ -506,8 +506,41 @@ pub struct Scheduler {
     /// Completion time of the last poll-triggered reconciliation, for the
     /// debounce window.
     last_poll_reconcile: Arc<std::sync::Mutex<Option<Instant>>>,
+    /// Serializes assignment passes: at most one `process_queue` walk per
+    /// scheduler at a time. The state write lock used to provide this
+    /// serialization implicitly by being held across the durable lease
+    /// write; G2 releases the lock around that await, so the gate keeps
+    /// two passes from deciding the same job concurrently and keeps the
+    /// cancel-reconcile from interleaving with an in-flight assignment.
+    assign_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
+/// Outcome of one admission decision inside a `process_queue` pass (G2).
+/// Phase 1 decides under the state write lock; `Assign` carries everything
+/// the durable write and mirror apply need so the lock can be released
+/// around the await.
+enum AdmissionDecision {
+    /// The queue has no more eligible jobs for this pass.
+    Exhausted,
+    /// The head job was deferred (lane limit, fast budget, no runner);
+    /// it is recorded in `skipped` and the walk continues.
+    Deferred,
+    /// The head job was selected for a runner; phase 2 persists the lease
+    /// and phase 3 applies the outcome.
+    Assign(PendingAssignment),
+}
+
+/// Everything an `Assign` decision needs after the state write lock is
+/// released. `job_id`/`runner_id`/`pipeline_run_id`/`repo_id` are Copy.
+struct PendingAssignment {
+    job_id: JobId,
+    runner_id: RunnerId,
+    pipeline_run_id: PipelineRunId,
+    repo_id: RepoId,
+    lane: Lane,
+    queued_at: i64,
+    lease_token: String,
+}
 impl Scheduler {
     /// Create a new scheduler without database
     pub fn new() -> Self {
@@ -524,6 +557,7 @@ impl Scheduler {
             metrics: None,
             reconcile_gate: Arc::new(tokio::sync::Mutex::new(())),
             last_poll_reconcile: Arc::new(std::sync::Mutex::new(None)),
+            assign_gate: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -542,6 +576,7 @@ impl Scheduler {
             metrics: None,
             reconcile_gate: Arc::new(tokio::sync::Mutex::new(())),
             last_poll_reconcile: Arc::new(std::sync::Mutex::new(None)),
+            assign_gate: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -577,6 +612,7 @@ impl Scheduler {
             metrics: self.metrics,
             reconcile_gate: self.reconcile_gate,
             last_poll_reconcile: self.last_poll_reconcile,
+            assign_gate: self.assign_gate,
         }
     }
 
@@ -1589,6 +1625,13 @@ impl Scheduler {
     }
 
     pub(crate) async fn process_queue_with_io_pressure(&self, io_pressure: HostIoPressure) {
+        // G2: one assignment pass per scheduler at a time. The state write
+        // lock used to serialize passes implicitly by being held across the
+        // whole walk; this pass releases it around the durable lease write,
+        // so the gate now owns that serialization. It also keeps the
+        // cancel-reconcile (which mutates the mirror) from interleaving with
+        // an in-flight assignment phase.
+        let _pass = self.assign_gate.lock().await;
         if self.db_pool.is_some() && !self.recovery_done.swap(true, Ordering::AcqRel) {
             if let Some(pool) = &self.db_pool {
                 match gitforge_db::queries::JobQueries::requeue_inflight(
@@ -1811,359 +1854,417 @@ impl Scheduler {
                 }
             }
         }
-        let mut state = self.state.write().await;
-        let now = Instant::now();
-        state
-            .storage_lease_blocked_runners
-            .retain(|_, retry_at| *retry_at > now);
-        let runners = state.list_online_runners();
-        let available_capacity: usize = runners
-            .iter()
-            .map(|runner| runner.capacity.max(0) as usize)
-            .sum();
-
-        // Bound one tick by the advertised aggregate capacity. Resource-class
-        // admission below may make the actual batch smaller.
-        let mut processed = 0;
-        let max_jobs_per_batch = available_capacity.max(1);
+        // Per-pass setup under one short write-lock hold. G2: the lock is
+        // no longer held across the durable lease write; the admission walk
+        // below releases it around every await that touches durable state.
+        let runners;
+        let max_jobs_per_batch;
+        let fast_budget;
+        let mut lane_running: HashMap<Lane, usize> = HashMap::new();
+        {
+            let mut state = self.state.write().await;
+            let now = Instant::now();
+            state
+                .storage_lease_blocked_runners
+                .retain(|_, retry_at| *retry_at > now);
+            runners = state.list_online_runners();
+            let available_capacity: usize = runners
+                .iter()
+                .map(|runner| runner.capacity.max(0) as usize)
+                .sum();
+            // Bound one tick by the advertised aggregate capacity.
+            // Resource-class admission below may make the actual batch
+            // smaller.
+            max_jobs_per_batch = available_capacity.max(1);
+            // Lane admission counters (#338): running jobs per lane (mutated
+            // by this batch's own assignments) and the fast-lane
+            // reserved-capacity budget. Recomputed once per batch — capacity
+            // only shrinks as we assign, so the initial headroom is the
+            // binding one.
+            for job_id in state.assigned_jobs.keys() {
+                let lane = state
+                    .job_definitions
+                    .get(job_id)
+                    .map_or_default(|definition| definition.lane);
+                *lane_running.entry(lane).or_default() += 1;
+            }
+            let lane_limits: HashMap<Lane, Option<usize>> = self.lane_limits.clone();
+            fast_budget = fast_reserved_budget(&lane_limits, &lane_running, available_capacity);
+        }
+        let lane_limits: HashMap<Lane, Option<usize>> = self.lane_limits.clone();
         // Jobs the current runner roster cannot admit right now (typically an
         // exclusive resource class already in flight). They stay queued while
         // the batch walks past them: stopping at the first blocked head job
         // stalled the whole runner whenever any `cargo test --workspace` job
         // queued behind another, even with free capacity and classless work
         // waiting.
+        let mut processed = 0;
         let mut skipped: HashSet<JobId> = HashSet::new();
-        // Lane admission counters (#338): running jobs per lane (mutated by
-        // this batch's own assignments) and the fast-lane reserved-capacity
-        // budget. Recomputed once per batch — capacity only shrinks as we
-        // assign, so the initial headroom is the binding one.
-        let mut lane_running: HashMap<Lane, usize> = HashMap::new();
-        for job_id in state.assigned_jobs.keys() {
-            let lane = state
-                .job_definitions
-                .get(job_id)
-                .map_or_default(|definition| definition.lane);
-            *lane_running.entry(lane).or_default() += 1;
-        }
-        let lane_limits: HashMap<Lane, Option<usize>> = self.lane_limits.clone();
-        let fast_budget = fast_reserved_budget(&lane_limits, &lane_running, available_capacity);
         let mut fast_admitted_this_batch: usize = 0;
 
         while processed < max_jobs_per_batch {
-            // Fairness counts in-flight jobs per repository, not queue depth:
-            // a multi-stage pipeline legitimately shows several queued DAG
-            // rows, so counting queued rows let one repo's visible backlog
-            // starve every other repository indefinitely. A burst monopolizes
-            // a runner through the jobs it keeps running; FIFO breaks the
-            // remaining ties. Recomputed each admission because the batch's
-            // own assignments change the load.
-            let mut running_by_repo: HashMap<RepoId, usize> = HashMap::new();
-            for (_, _, running_repo) in state.assigned_jobs.values() {
-                *running_by_repo.entry(*running_repo).or_default() += 1;
-            }
+            // ---- Phase 1: decide under the write lock, release it before
+            // any await that touches durable state (G2). ----
+            let decision = 'phase1: {
+                let mut state = self.state.write().await;
 
-            // Peek at next eligible job
-            let job = match state.queue.peek_fair(&skipped, &running_by_repo) {
-                Some(j) => j,
-                None => break, // No more eligible jobs
-            };
+                // Fairness counts in-flight jobs per repository, not queue depth:
+                // a multi-stage pipeline legitimately shows several queued DAG
+                // rows, so counting queued rows let one repo's visible backlog
+                // starve every other repository indefinitely. A burst monopolizes
+                // a runner through the jobs it keeps running; FIFO breaks the
+                // remaining ties. Recomputed each admission because the batch's
+                // own assignments change the load.
+                let mut running_by_repo: HashMap<RepoId, usize> = HashMap::new();
+                for (_, _, running_repo) in state.assigned_jobs.values() {
+                    *running_by_repo.entry(*running_repo).or_default() += 1;
+                }
 
-            let job_id = job.job_id;
-            let pipeline_run_id = job.pipeline_run_id;
-            let repo_id = job.repo_id;
-            let job_lane = job.lane;
-            let job_queued_at = job.queued_at;
-            let definition = state.job_definitions.get(&job_id).cloned();
+                // Peek at next eligible job
+                let job = match state.queue.peek_fair(&skipped, &running_by_repo) {
+                    Some(j) => j,
+                    None => break 'phase1 AdmissionDecision::Exhausted,
+                };
 
-            // Compile and Heavy-lane jobs are storage-sensitive. Admission
-            // below is scoped to each runner's declared storage domain.
-            let pressure_sensitive = job_lane == Lane::Heavy
-                || definition
-                    .as_ref()
-                    .is_some_and(|definition| resource_class(definition).is_some());
-            let host_pressure_deferral =
-                pressure_sensitive.then(|| io_pressure.deferral()).flatten();
+                let job_id = job.job_id;
+                let pipeline_run_id = job.pipeline_run_id;
+                let repo_id = job.repo_id;
+                let job_lane = job.lane;
+                let job_queued_at = job.queued_at;
+                let definition = state.job_definitions.get(&job_id).cloned();
 
-            // Lane admission (#338). A deferral is durable and explainable:
-            // the job stays queued with a recorded reason instead of a bare
-            // 'queued', and the walk moves on so one blocked lane cannot
-            // head-of-line-block the rest.
-            if let Some(limit) = lane_limits.get(&job_lane).copied().flatten() {
-                if lane_running.get(&job_lane).copied().unwrap_or(0) >= limit {
-                    tracing::debug!(%job_id, lane = job_lane.as_str(), "lane at limit, deferring");
-                    self.record_deferral(&mut state, job_id, DeferredReason::LaneLimit);
+                // Compile and Heavy-lane jobs are storage-sensitive. Admission
+                // below is scoped to each runner's declared storage domain.
+                let pressure_sensitive = job_lane == Lane::Heavy
+                    || definition
+                        .as_ref()
+                        .is_some_and(|definition| resource_class(definition).is_some());
+                let host_pressure_deferral =
+                    pressure_sensitive.then(|| io_pressure.deferral()).flatten();
+
+                // Lane admission (#338). A deferral is durable and explainable:
+                // the job stays queued with a recorded reason instead of a bare
+                // 'queued', and the walk moves on so one blocked lane cannot
+                // head-of-line-block the rest.
+                if let Some(limit) = lane_limits.get(&job_lane).copied().flatten() {
+                    if lane_running.get(&job_lane).copied().unwrap_or(0) >= limit {
+                        tracing::debug!(%job_id, lane = job_lane.as_str(), "lane at limit, deferring");
+                        self.record_deferral(&mut state, job_id, DeferredReason::LaneLimit);
+                        skipped.insert(job_id);
+                        break 'phase1 AdmissionDecision::Deferred;
+                    }
+                }
+                if job_lane == Lane::Fast
+                    && fast_admitted_this_batch >= fast_budget
+                    && now_millis() - job.queued_at < crate::queue::LANE_AGING_MILLIS
+                {
+                    // Fast reserved capacity: a fast burst may not consume the
+                    // last slots while standard/heavy work waits. Aged jobs
+                    // bypass the budget — the aging override already decided
+                    // they have waited long enough.
+                    tracing::debug!(%job_id, "fast reserved capacity exhausted, deferring");
+                    self.record_deferral(&mut state, job_id, DeferredReason::FastReservedCapacity);
                     skipped.insert(job_id);
-                    continue;
+                    break 'phase1 AdmissionDecision::Deferred;
                 }
-            }
-            if job_lane == Lane::Fast
-                && fast_admitted_this_batch >= fast_budget
-                && now_millis() - job.queued_at < crate::queue::LANE_AGING_MILLIS
-            {
-                // Fast reserved capacity: a fast burst may not consume the
-                // last slots while standard/heavy work waits. Aged jobs
-                // bypass the budget — the aging override already decided
-                // they have waited long enough.
-                tracing::debug!(%job_id, "fast reserved capacity exhausted, deferring");
-                self.record_deferral(&mut state, job_id, DeferredReason::FastReservedCapacity);
-                skipped.insert(job_id);
-                continue;
-            }
 
-            // Select runner using policy
-            let mut available = runners.clone();
-            // A runner whose free slot is taken away by the exclusive resource
-            // class is a different block from a runner that is simply busy:
-            // only the class is an admission rule of the scheduler, so
-            // remember when the class is what removed the capacity.
-            let mut class_conflict_blocked = false;
-            let mut host_storage_lease_blocked = false;
-            let mut storage_domain_blocked = false;
-            let mut host_pressure_blocked = None;
-            let mut capability_blocked = false;
-            let mut infrastructure_retry_blocked = false;
-            // Restart recovery can re-adopt a live job before that runner
-            // reconnects and republishes its storage domain. Until then we
-            // cannot prove which storage domain is busy, so fail closed for
-            // storage-sensitive work instead of treating the missing
-            // metadata as an idle domain.
-            let unknown_storage_domain_busy = pressure_sensitive
-                && state.assigned_jobs.iter().any(
-                    |(assigned_job_id, (assigned_runner_id, _, _))| {
-                        let storage_sensitive = state
-                            .job_definitions
-                            .get(assigned_job_id)
-                            .is_none_or(|assigned| {
-                                assigned.lane == Lane::Heavy || resource_class(assigned).is_some()
-                            });
-                        let domain_unknown = state
-                            .runners
-                            .get(assigned_runner_id)
-                            .is_none_or(|runner| runner.storage_domain.trim().is_empty());
-                        storage_sensitive && domain_unknown
-                    },
-                );
-            for runner in &mut available {
-                let in_flight = state
-                    .assigned_jobs
-                    .values()
-                    .filter(|(assigned_runner, _, _)| *assigned_runner == runner.id)
-                    .count() as i32;
-                runner.capacity = (runner.capacity - in_flight).max(0);
-                if let Some(definition) = &definition {
-                    if runner_has_resource_class_conflict(&state, runner.id, definition) {
-                        if runner.capacity > 0 {
-                            class_conflict_blocked = true;
-                        }
-                        runner.capacity = 0;
-                    }
-                }
-                if pressure_sensitive {
-                    let domain_busy = unknown_storage_domain_busy
-                        || state.assigned_jobs.iter().any(
-                            |(assigned_job_id, (assigned_runner_id, _, _))| {
-                                state.runners.get(assigned_runner_id).is_some_and(
-                                    |assigned_runner| {
-                                        assigned_runner.storage_domain == runner.storage_domain
-                                    },
-                                ) && state.job_definitions.get(assigned_job_id).is_some_and(
-                                    |assigned| {
-                                        assigned.lane == Lane::Heavy
-                                            || resource_class(assigned).is_some()
-                                    },
-                                )
-                            },
-                        );
-                    if domain_busy && runner.capacity > 0 {
-                        storage_domain_blocked = true;
-                        runner.capacity = 0;
-                    }
-                    if runner.storage_domain == io_pressure.storage_domain() {
-                        if let Some(reason) = host_pressure_deferral {
-                            if runner.capacity > 0 {
-                                host_pressure_blocked = Some(host_io_deferred_reason(reason));
-                                runner.capacity = 0;
-                            }
-                        }
-                    }
-                }
-                if let Some(definition) = &definition {
-                    if !runner_covers_requirements(runner, &definition.runs_on) {
-                        capability_blocked = true;
-                        runner.capacity = 0;
-                    }
-                }
-                if state
-                    .infrastructure_failed_runners
-                    .get(&job_id)
-                    .is_some_and(|failed| failed.contains(&runner.id))
-                {
-                    infrastructure_retry_blocked = true;
-                    runner.capacity = 0;
-                }
-                if pressure_sensitive
-                    && state.storage_lease_blocked_runners.contains_key(&runner.id)
-                {
-                    host_storage_lease_blocked |= runner.capacity > 0;
-                    runner.capacity = 0;
-                }
-            }
-            let runner_id = self.policy.select_runner(job_id, &available).await;
-
-            match runner_id {
-                Some(r_id) => {
-                    let lease_token = state
-                        .job_leases
-                        .entry(job_id)
-                        .or_insert_with(|| Uuid::new_v4().to_string())
-                        .clone();
-
-                    // Let the durable database win races between scheduler
-                    // instances before mutating this scheduler's mirror.
-                    if let Some(pool) = &self.db_pool {
-                        match gitforge_db::queries::JobQueries::assign_with_lease(
-                            pool,
-                            job_id,
-                            r_id,
-                            &lease_token,
-                        )
-                        .await
-                        {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                state.queue.remove(job_id);
-                                // The durable row refused the assignment
-                                // because it is already held. If this
-                                // scheduler still mirrors the job as
-                                // assigned, the runner holds the lease this
-                                // scheduler gave it: dropping the mirror's
-                                // lease here would make every completion it
-                                // sends fail the in-memory lease check, and
-                                // the job would be fenced as lost while it
-                                // is running (GF-12).
-                                if !state.assigned_jobs.contains_key(&job_id) {
-                                    state.job_leases.remove(&job_id);
-                                }
-                                tracing::debug!(%job_id, "job assignment won by another scheduler");
-                                continue;
-                            }
-                            Err(error) => {
-                                state.job_leases.remove(&job_id);
-                                tracing::error!(%error, %job_id, "failed to persist durable job lease");
-                                // A single job's lease-persistence failure must not
-                                // abort the rest of the dispatch batch. The job stays
-                                // queued for the next admission pass; skip it now so
-                                // the walk does not re-peek it and stall.
-                                skipped.insert(job_id);
-                                continue;
-                            }
-                        }
-                    }
-
-                    // Dequeue and assign (JobId and RunnerId are Copy types)
-                    state.queue.remove(job_id);
-                    state.job_assignments.insert(job_id, r_id);
-                    state.job_assigned_at.insert(job_id, Instant::now());
-                    state
+                // Select runner using policy
+                let mut available = runners.clone();
+                // A runner whose free slot is taken away by the exclusive resource
+                // class is a different block from a runner that is simply busy:
+                // only the class is an admission rule of the scheduler, so
+                // remember when the class is what removed the capacity.
+                let mut class_conflict_blocked = false;
+                let mut host_storage_lease_blocked = false;
+                let mut storage_domain_blocked = false;
+                let mut host_pressure_blocked = None;
+                let mut capability_blocked = false;
+                let mut infrastructure_retry_blocked = false;
+                // Restart recovery can re-adopt a live job before that runner
+                // reconnects and republishes its storage domain. Until then we
+                // cannot prove which storage domain is busy, so fail closed for
+                // storage-sensitive work instead of treating the missing
+                // metadata as an idle domain.
+                let unknown_storage_domain_busy = pressure_sensitive
+                    && state.assigned_jobs.iter().any(
+                        |(assigned_job_id, (assigned_runner_id, _, _))| {
+                            let storage_sensitive = state
+                                .job_definitions
+                                .get(assigned_job_id)
+                                .is_none_or(|assigned| {
+                                    assigned.lane == Lane::Heavy
+                                        || resource_class(assigned).is_some()
+                                });
+                            let domain_unknown = state
+                                .runners
+                                .get(assigned_runner_id)
+                                .is_none_or(|runner| runner.storage_domain.trim().is_empty());
+                            storage_sensitive && domain_unknown
+                        },
+                    );
+                for runner in &mut available {
+                    let in_flight = state
                         .assigned_jobs
-                        .insert(job_id, (r_id, pipeline_run_id, repo_id));
-                    tracing::info!("assigned job {} to runner {}", job_id, r_id);
-                    state.deferred_reasons.remove(&job_id);
-                    if let Some(metrics) = &self.metrics {
-                        let queued_for = now_millis().saturating_sub(job_queued_at);
-                        metrics.record_job_dispatch_latency(
-                            job_lane.as_str(),
-                            (queued_for / 1000) as f64,
-                        );
-                        metrics.record_job_assignment();
+                        .values()
+                        .filter(|(assigned_runner, _, _)| *assigned_runner == runner.id)
+                        .count() as i32;
+                    runner.capacity = (runner.capacity - in_flight).max(0);
+                    if let Some(definition) = &definition {
+                        if runner_has_resource_class_conflict(&state, runner.id, definition) {
+                            if runner.capacity > 0 {
+                                class_conflict_blocked = true;
+                            }
+                            runner.capacity = 0;
+                        }
                     }
-                    *lane_running.entry(job_lane).or_default() += 1;
-                    if job_lane == Lane::Fast {
-                        fast_admitted_this_batch += 1;
+                    if pressure_sensitive {
+                        let domain_busy = unknown_storage_domain_busy
+                            || state.assigned_jobs.iter().any(
+                                |(assigned_job_id, (assigned_runner_id, _, _))| {
+                                    state.runners.get(assigned_runner_id).is_some_and(
+                                        |assigned_runner| {
+                                            assigned_runner.storage_domain == runner.storage_domain
+                                        },
+                                    ) && state.job_definitions.get(assigned_job_id).is_some_and(
+                                        |assigned| {
+                                            assigned.lane == Lane::Heavy
+                                                || resource_class(assigned).is_some()
+                                        },
+                                    )
+                                },
+                            );
+                        if domain_busy && runner.capacity > 0 {
+                            storage_domain_blocked = true;
+                            runner.capacity = 0;
+                        }
+                        if runner.storage_domain == io_pressure.storage_domain() {
+                            if let Some(reason) = host_pressure_deferral {
+                                if runner.capacity > 0 {
+                                    host_pressure_blocked = Some(host_io_deferred_reason(reason));
+                                    runner.capacity = 0;
+                                }
+                            }
+                        }
                     }
-                    processed += 1;
-
-                    // Emit event
-                    let event = SchedulerEvent::JobAssigned {
-                        job_id,
-                        runner_id: r_id,
-                        pipeline_run_id,
-                    };
-                    let _ = self.event_tx.send(event);
+                    if let Some(definition) = &definition {
+                        if !runner_covers_requirements(runner, &definition.runs_on) {
+                            capability_blocked = true;
+                            runner.capacity = 0;
+                        }
+                    }
+                    if state
+                        .infrastructure_failed_runners
+                        .get(&job_id)
+                        .is_some_and(|failed| failed.contains(&runner.id))
+                    {
+                        infrastructure_retry_blocked = true;
+                        runner.capacity = 0;
+                    }
+                    if pressure_sensitive
+                        && state.storage_lease_blocked_runners.contains_key(&runner.id)
+                    {
+                        host_storage_lease_blocked |= runner.capacity > 0;
+                        runner.capacity = 0;
+                    }
                 }
-                None => {
-                    // No runner can take this job right now. Leave it queued
-                    // and consider the next one so a single blocked job cannot
-                    // idle the runner's remaining capacity.
-                    if let Some(reason) = host_pressure_blocked {
-                        tracing::debug!(
-                            %job_id,
-                            reason = reason.as_str(),
-                            storage_domain = io_pressure.storage_domain(),
-                            "job deferred by host-local resource pressure"
-                        );
-                        self.record_deferral(&mut state, job_id, reason);
-                    } else if storage_domain_blocked {
-                        tracing::debug!(
-                            %job_id,
-                            "job deferred: storage-sensitive work is active in every eligible storage domain"
-                        );
-                        self.record_deferral(
-                            &mut state,
+                let runner_id = self.policy.select_runner(job_id, &available).await;
+
+                match runner_id {
+                    Some(r_id) => {
+                        let lease_token = state
+                            .job_leases
+                            .entry(job_id)
+                            .or_insert_with(|| Uuid::new_v4().to_string())
+                            .clone();
+                        // The job is decided for this pass: mark it skipped so a
+                        // phase-3 failure leaves the walk from re-peeking it.
+                        skipped.insert(job_id);
+                        AdmissionDecision::Assign(PendingAssignment {
                             job_id,
-                            DeferredReason::HostStorageSlotBusy,
-                        );
-                    } else if host_storage_lease_blocked {
-                        tracing::debug!(
+                            runner_id: r_id,
+                            pipeline_run_id,
+                            repo_id,
+                            lane: job_lane,
+                            queued_at: job_queued_at,
+                            lease_token,
+                        })
+                    }
+                    None => {
+                        // No runner can take this job right now. Leave it queued
+                        // and consider the next one so a single blocked job cannot
+                        // idle the runner's remaining capacity.
+                        if let Some(reason) = host_pressure_blocked {
+                            tracing::debug!(
+                                %job_id,
+                                reason = reason.as_str(),
+                                storage_domain = io_pressure.storage_domain(),
+                                "job deferred by host-local resource pressure"
+                            );
+                            self.record_deferral(&mut state, job_id, reason);
+                        } else if storage_domain_blocked {
+                            tracing::debug!(
+                                %job_id,
+                                "job deferred: storage-sensitive work is active in every eligible storage domain"
+                            );
+                            self.record_deferral(
+                                &mut state,
+                                job_id,
+                                DeferredReason::HostStorageSlotBusy,
+                            );
+                        } else if host_storage_lease_blocked {
+                            tracing::debug!(
                             "job {} deferred: runner host resource admission is busy or pressure-blocked",
                             job_id
                         );
-                        self.record_deferral(
-                            &mut state,
-                            job_id,
-                            DeferredReason::HostResourceAdmissionBusy,
-                        );
-                    } else if infrastructure_retry_blocked {
-                        tracing::debug!(
+                            self.record_deferral(
+                                &mut state,
+                                job_id,
+                                DeferredReason::HostResourceAdmissionBusy,
+                            );
+                        } else if infrastructure_retry_blocked {
+                            tracing::debug!(
                             "job {} deferred: every eligible runner already returned infrastructure_failure for it",
                             job_id
                         );
-                        self.record_deferral(
-                            &mut state,
-                            job_id,
-                            DeferredReason::InfrastructureRetryWait,
-                        );
-                    } else if capability_blocked {
-                        tracing::debug!(
+                            self.record_deferral(
+                                &mut state,
+                                job_id,
+                                DeferredReason::InfrastructureRetryWait,
+                            );
+                        } else if capability_blocked {
+                            tracing::debug!(
                             "job {} deferred: no online runner advertises every required capability",
                             job_id
                         );
-                        self.record_deferral(
-                            &mut state,
-                            job_id,
-                            DeferredReason::CapabilityMismatch,
-                        );
-                    } else if class_conflict_blocked {
-                        // The exclusive resource class is what removed the
-                        // capacity of every runner that had any. Name it
-                        // durably: a job blocked by the class used to sit
-                        // queued with no reason at all (GF-14).
-                        tracing::debug!(
-                            "job {} deferred: resource class already in flight",
-                            job_id
-                        );
-                        self.record_deferral(
-                            &mut state,
-                            job_id,
-                            DeferredReason::ResourceClassConflict,
-                        );
-                    } else {
-                        tracing::debug!(
-                            "no runner available for job {}, skipping to next queued job",
-                            job_id
-                        );
+                            self.record_deferral(
+                                &mut state,
+                                job_id,
+                                DeferredReason::CapabilityMismatch,
+                            );
+                        } else if class_conflict_blocked {
+                            // The exclusive resource class is what removed the
+                            // capacity of every runner that had any. Name it
+                            // durably: a job blocked by the class used to sit
+                            // queued with no reason at all (GF-14).
+                            tracing::debug!(
+                                "job {} deferred: resource class already in flight",
+                                job_id
+                            );
+                            self.record_deferral(
+                                &mut state,
+                                job_id,
+                                DeferredReason::ResourceClassConflict,
+                            );
+                        } else {
+                            tracing::debug!(
+                                "no runner available for job {}, skipping to next queued job",
+                                job_id
+                            );
+                        }
+                        skipped.insert(job_id);
+                        AdmissionDecision::Deferred
                     }
-                    skipped.insert(job_id);
+                }
+            };
+
+            match decision {
+                AdmissionDecision::Exhausted => break,
+                AdmissionDecision::Deferred => continue,
+                AdmissionDecision::Assign(pending) => {
+                    // ---- Phase 2: the durable write, mirror lock released ----
+                    let db_outcome = if let Some(pool) = &self.db_pool {
+                        gitforge_db::queries::JobQueries::assign_with_lease(
+                            pool,
+                            pending.job_id,
+                            pending.runner_id,
+                            &pending.lease_token,
+                        )
+                        .await
+                    } else {
+                        Ok(true)
+                    };
+
+                    // ---- Phase 3: apply the outcome under the write lock ----
+                    let mut state = self.state.write().await;
+                    match db_outcome {
+                        Ok(true) => {
+                            // A cancellation may have landed while the
+                            // durable write was in flight; the mirror
+                            // already dropped the job.
+                            if state.cancelled_jobs.contains(&pending.job_id) {
+                                state.job_leases.remove(&pending.job_id);
+                                continue;
+                            }
+                            // Dequeue and assign (JobId and RunnerId are Copy types)
+                            state.queue.remove(pending.job_id);
+                            state
+                                .job_assignments
+                                .insert(pending.job_id, pending.runner_id);
+                            state.job_assigned_at.insert(pending.job_id, Instant::now());
+                            state.assigned_jobs.insert(
+                                pending.job_id,
+                                (pending.runner_id, pending.pipeline_run_id, pending.repo_id),
+                            );
+                            tracing::info!(
+                                "assigned job {} to runner {}",
+                                pending.job_id,
+                                pending.runner_id
+                            );
+                            state.deferred_reasons.remove(&pending.job_id);
+                            if let Some(metrics) = &self.metrics {
+                                let queued_for = now_millis().saturating_sub(pending.queued_at);
+                                metrics.record_job_dispatch_latency(
+                                    pending.lane.as_str(),
+                                    (queued_for / 1000) as f64,
+                                );
+                                metrics.record_job_assignment();
+                            }
+                            *lane_running.entry(pending.lane).or_default() += 1;
+                            if pending.lane == Lane::Fast {
+                                fast_admitted_this_batch += 1;
+                            }
+                            processed += 1;
+
+                            // Emit event
+                            let event = SchedulerEvent::JobAssigned {
+                                job_id: pending.job_id,
+                                runner_id: pending.runner_id,
+                                pipeline_run_id: pending.pipeline_run_id,
+                            };
+                            let _ = self.event_tx.send(event);
+                        }
+                        Ok(false) => {
+                            state.queue.remove(pending.job_id);
+                            // The durable row refused the assignment
+                            // because it is already held. If this
+                            // scheduler still mirrors the job as
+                            // assigned, the runner holds the lease this
+                            // scheduler gave it: dropping the mirror's
+                            // lease here would make every completion it
+                            // sends fail the in-memory lease check, and
+                            // the job would be fenced as lost while it
+                            // is running (GF-12).
+                            if !state.assigned_jobs.contains_key(&pending.job_id) {
+                                state.job_leases.remove(&pending.job_id);
+                            }
+                            tracing::debug!(
+                                job_id = %pending.job_id,
+                                "job assignment won by another scheduler"
+                            );
+                        }
+                        Err(error) => {
+                            state.job_leases.remove(&pending.job_id);
+                            tracing::error!(
+                                %error,
+                                job_id = %pending.job_id,
+                                "failed to persist durable job lease"
+                            );
+                            // A single job's lease-persistence failure must not
+                            // abort the rest of the dispatch batch. The job stays
+                            // queued for the next admission pass; it is already
+                            // in `skipped` so the walk does not re-peek it.
+                        }
+                    }
                 }
             }
         }
@@ -3678,6 +3779,117 @@ mod tests {
         assert_eq!(scheduler.is_assigned(job_id).await, Some(runner_id));
     }
 
+    /// G2 acceptance: the state write lock must not be held across the
+    /// durable lease write. A second connection holds the SQLite write lock
+    /// (`BEGIN IMMEDIATE`) so `assign_with_lease` stalls in its busy handler;
+    /// a probe task samples the scheduler's read-lock acquisition latency
+    /// throughout. Before the phase split the probe would block for the whole
+    /// DB stall; now the lock is released around the await, so the probe
+    /// never waits more than a short phase hold.
+    #[tokio::test]
+    async fn write_lock_is_not_held_across_durable_lease_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("scheduler.db");
+        let db_url = db_path.to_str().expect("utf-8 db path").to_string();
+
+        let pool = gitforge_db::Pool::new(&db_url).await.unwrap();
+        pool.migrate().await.unwrap();
+        let (run_id, repo_id) = seed_durable_run(&pool).await;
+        let scheduler = Scheduler::with_db(pool.clone());
+
+        // First pass completes restart recovery against the empty tables so
+        // the measured pass below goes straight to the assignment walk.
+        scheduler
+            .process_queue_with_io_pressure(HostIoPressure::from_text("", 0.0))
+            .await;
+
+        let runner_id = scheduler
+            .register_runner(make_runner(
+                RunnerId::new(),
+                "lockscope-runner",
+                "online",
+                1,
+            ))
+            .await
+            .id;
+        let job_id = JobId::new();
+        let definition = JobExecutionDefinition {
+            commands: vec!["echo lockscope".to_string()],
+            image: "alpine:3".to_string(),
+            working_dir: None,
+            workspace_path: None,
+            container_working_dir: None,
+            step_working_directories: Vec::new(),
+            timeout_secs: 30,
+            env: HashMap::new(),
+            volumes: Vec::new(),
+            lane: Lane::Standard,
+            fault: None,
+            runs_on: Vec::new(),
+        };
+        scheduler
+            .enqueue_with_definition_and_image_and_timeout(job_id, run_id, repo_id, definition)
+            .await
+            .unwrap();
+
+        // A second connection holds the SQLite write lock, so the measured
+        // pass's `assign_with_lease` UPDATE stalls in the busy handler.
+        let blocker_pool = gitforge_db::Pool::new(&db_url).await.unwrap();
+        let mut blocker_conn = blocker_pool.pool().acquire().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *blocker_conn)
+            .await
+            .unwrap();
+
+        // Probe: sample the scheduler's read-lock acquisition latency while
+        // the durable write is in flight.
+        let state = scheduler.state.clone();
+        let probe = tokio::spawn(async move {
+            let mut max_wait = std::time::Duration::ZERO;
+            let mut samples = 0usize;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(900);
+            while tokio::time::Instant::now() < deadline {
+                let started = std::time::Instant::now();
+                drop(state.read().await);
+                max_wait = max_wait.max(started.elapsed());
+                samples += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            (max_wait, samples)
+        });
+
+        // Release the write lock after 300 ms.
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let _ = sqlx::query("ROLLBACK").execute(&mut *blocker_conn).await;
+            drop(blocker_conn);
+        });
+
+        let started = std::time::Instant::now();
+        scheduler
+            .process_queue_with_io_pressure(HostIoPressure::from_text("", 0.0))
+            .await;
+        let elapsed = started.elapsed();
+        releaser.await.unwrap();
+
+        // The durable write really stalled on the held write lock ...
+        assert!(
+            elapsed >= std::time::Duration::from_millis(250),
+            "expected the lease write to block on the held write lock, took {elapsed:?}"
+        );
+        // ... and the state lock stayed acquirable throughout (G2: the lock
+        // is released around the durable write, so the probe never waits
+        // more than a short phase hold).
+        let (max_wait, samples) = probe.await.unwrap();
+        assert!(
+            max_wait < std::time::Duration::from_millis(50),
+            "read lock waited {max_wait:?} across the durable write (samples: {samples})"
+        );
+        assert!(samples > 100, "probe only sampled {samples} times");
+
+        // The assignment eventually landed once the write lock freed.
+        assert_eq!(scheduler.is_assigned(job_id).await, Some(runner_id));
+    }
     #[tokio::test]
     async fn test_api_cancelled_assigned_job_is_not_reassigned() {
         let pool = gitforge_db::Pool::memory().await.unwrap();
