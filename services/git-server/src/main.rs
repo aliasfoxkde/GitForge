@@ -158,7 +158,8 @@ async fn main() -> anyhow::Result<()> {
     if state.db_pool.is_some() && state.ci_trigger_url.is_some() && state.ci_trigger_token.is_some()
     {
         let delivery_state = state.clone();
-        // TODO: cap concurrent retry tasks per process (max 100)
+        // Retry tasks are capped by RETRY_LIMIT semaphore (100 permits) in
+        // persist_ci_trigger; this loop is the single delivery consumer.
         tokio::spawn(async move { ci_delivery_loop(delivery_state).await });
         // Dead letter cleanup runs hourly; pool is None when DB is not configured.
         if let Some(pool) = state.dead_letter_pool.clone() {
