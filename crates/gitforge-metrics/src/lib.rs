@@ -55,6 +55,17 @@ pub struct Metrics {
     pub db_write_duration_seconds: HistogramVec,
     pub db_write_retries_total: IntCounterVec,
     pub db_pool_acquire_seconds: Histogram,
+
+    // Host pressure metrics (G1: instrument the pressure surface)
+    pub io_pressure_full_avg10_pct: IntGauge,
+    pub cpu_pressure_some_avg10_pct: IntGauge,
+    pub runner_active_jobs: IntGauge,
+    pub runner_capacity: IntGauge,
+    pub artifact_bytes_total: IntGauge,
+    pub cache_bytes_total: IntGauge,
+    pub workspace_bytes_total: IntGauge,
+    pub job_log_bytes_total: IntGauge,
+    pub lease_age_seconds: IntGauge,
 }
 
 impl Metrics {

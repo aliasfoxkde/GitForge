@@ -1201,8 +1201,8 @@ impl RunnerAgent {
                                         let active_job_ids: Vec<String> = heartbeat_active_jobs
                                             .snapshot()
                                             .await
-                                            .iter()
-                                            .cloned()
+                                            .to_set()
+                                            .into_iter()
                                             .collect();
                                         match heartbeat_sandbox
                                             .owned_container_ids(&active_job_ids)
