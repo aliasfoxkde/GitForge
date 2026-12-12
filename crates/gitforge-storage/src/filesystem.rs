@@ -1142,10 +1142,7 @@ mod tests {
     /// oldest-first eviction order is deterministic regardless of the
     /// filesystem's timestamp resolution.
     fn set_mtime(path: &std::path::Path, when: std::time::SystemTime) {
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(path)
-            .unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
         file.set_modified(when).unwrap();
     }
 
@@ -1174,13 +1171,7 @@ mod tests {
         let now = std::time::SystemTime::now();
         let hours_ago = |h: u64| now - std::time::Duration::from_secs(h * 3600);
         let keys: Vec<CacheKey> = (0..3)
-            .map(|i| {
-                CacheKey::new(
-                    gitforge_common::RepoId::new(),
-                    &format!("key-{i}"),
-                    "main",
-                )
-            })
+            .map(|i| CacheKey::new(gitforge_common::RepoId::new(), &format!("key-{i}"), "main"))
             .collect();
         let data_sizes = [300usize, 200usize, 100usize];
         for (i, key) in keys.iter().enumerate() {

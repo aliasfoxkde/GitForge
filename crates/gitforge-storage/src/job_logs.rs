@@ -750,9 +750,6 @@ mod tests {
             .join(format!("{job_old}.meta.json"))
             .exists());
         // The recent log survives intact.
-        assert_eq!(
-            store.get(&job_recent).await.unwrap().unwrap(),
-            recent_data
-        );
+        assert_eq!(store.get(&job_recent).await.unwrap().unwrap(), recent_data);
     }
 }

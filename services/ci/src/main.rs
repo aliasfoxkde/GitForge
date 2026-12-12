@@ -1899,7 +1899,9 @@ async fn run_reconciliation_loop(pool: gitforge_db::Pool, metrics: std::sync::Ar
         let reclaimed = storage_retention_sweep().await;
         if reclaimed > 0 {
             total_reclaimed += reclaimed;
-            metrics.storage_reclaimed_bytes_total.set(total_reclaimed as i64);
+            metrics
+                .storage_reclaimed_bytes_total
+                .set(total_reclaimed as i64);
         }
     }
 }
