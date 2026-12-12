@@ -3,7 +3,7 @@
 //! These tests verify the runner agent's HTTP communication with scheduler
 //! and job execution functionality.
 
-use gitforge_runner::{RunnerAgent, RunnerConfig};
+use gitforge_runner::RunnerConfig;
 use gitforge_runner::executor::{ExecutableJob, JobStep, JobResult, JobExecutor};
 use gitforge_sandbox::pool::PoolIdentity;
 use gitforge_common::{JobId, PipelineRunId};

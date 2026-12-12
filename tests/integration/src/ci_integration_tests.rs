@@ -7,8 +7,8 @@ use gitforge_common::{
     JobId, JobStatus, PipelineId, PipelineRunId, PipelineStatus, RepoId, RunnerId,
 };
 use gitforge_ci::{
-    CiEngine, DagBuilder, JobGraph, JobNode, JobStateMachine, PipelineDefinition,
-    PipelineExecutor, PipelineTriggerEvent, TriggerType, JobDefinition, StepDefinition,
+    CiEngine, DagBuilder, JobGraph, JobNode, JobStateMachine, JobDefinition,
+    PipelineDefinition, PipelineExecutor, PipelineTriggerEvent, StepDefinition, TriggerType,
 };
 use std::collections::HashMap;
 

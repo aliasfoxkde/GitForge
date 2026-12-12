@@ -5,8 +5,8 @@
 //! - Pipeline from trigger to completion
 
 use gitforge_ci::{
-    CiEngine, DagBuilder, JobGraph, PipelineDefinition, PipelineExecutor,
-    PipelineTriggerEvent, TriggerType, JobDefinition, StepDefinition,
+    CiEngine, DagBuilder, JobGraph, JobDefinition, PipelineDefinition, PipelineExecutor,
+    PipelineTriggerEvent, StepDefinition, TriggerType,
 };
 use gitforge_common::{
     JobId, JobStatus, PipelineId, PipelineRunId, PipelineStatus, RepoId, RunnerId, UserId,
@@ -15,8 +15,8 @@ use gitforge_db::models::{Job, Pipeline, PipelineRun, Repository, Runner, Runner
 use gitforge_db::queries::{
     JobQueries, PipelineQueries, PipelineRunQueries, RepoQueries, RunnerQueries, UserQueries,
 };
+use gitforge_scheduler::{Priority, Scheduler};
 use gitforge_db::Pool;
-use gitforge_scheduler::{Scheduler, Priority};
 use std::collections::HashMap;
 
 /// Create a complete test database with all entities
@@ -155,7 +155,7 @@ async fn test_scheduler_with_runner_registration() {
     let repo_id = RepoId::new();
 
     scheduler.enqueue_with_priority(job_id1, run_id, repo_id, Priority::High).await;
-    scheduler.enqueue(job_id2, run_id, repo_id).await;
+    scheduler.enqueue(job_id2, run_id, repo_id).await.expect("enqueue should succeed");
 
     assert_eq!(scheduler.queue_len().await, 2);
 
@@ -175,7 +175,7 @@ async fn test_scheduler_job_cancel() {
     let run_id = PipelineRunId::new();
     let repo_id = RepoId::new();
 
-    scheduler.enqueue(job_id, run_id, repo_id).await;
+    scheduler.enqueue(job_id, run_id, repo_id).await.expect("enqueue should succeed");
     assert_eq!(scheduler.queue_len().await, 1);
 
     scheduler.cancel(job_id).await;

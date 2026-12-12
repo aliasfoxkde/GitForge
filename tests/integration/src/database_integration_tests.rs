@@ -6,10 +6,9 @@
 //! - Job assignment and status updates
 //! - Runner management
 
-use gitforge_common::{JobId, PipelineId, PipelineRunId, RepoId, RunnerId, UserId};
-use gitforge_db::models::{Job, Pipeline, PipelineRun, Repository, Runner, RunnerType, User};
+use gitforge_common::{PipelineId, RepoId};
+use gitforge_db::models::{Job, Pipeline, RunnerType};
 use gitforge_db::queries::{JobQueries, PipelineQueries, PipelineRunQueries, RepoQueries, RunnerQueries, UserQueries};
-use gitforge_db::Pool;
 use crate::integration_test_helpers::*;
 
 /// Test repository creation, retrieval, listing, and deletion

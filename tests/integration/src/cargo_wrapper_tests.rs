@@ -4,8 +4,8 @@
 //! through the gitforge-buildd daemon for concurrency control.
 
 use std::process::Command;
-use std::time::Duration;
 use std::thread;
+use std::time::Duration;
 
 /// Strip ANSI color codes from string
 fn strip_ansi(s: &str) -> String {
