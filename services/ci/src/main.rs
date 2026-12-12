@@ -26,7 +26,9 @@ use gitforge_metrics::Metrics;
 use gitforge_process::{create_shutdown_flag, spawn_shutdown_handler, wait_for_shutdown};
 use gitforge_scheduler::{
     assigner::{job_fence_grace_secs_from_env, JobExecutionDefinition, DEFAULT_JOB_TIMEOUT_SECS},
-    create_state_with_artifact_storage, scheduler_routes, Scheduler, SchedulerEvent,
+    create_state_with_artifact_storage,
+    io_pressure::HostIoPressure,
+    scheduler_routes, Scheduler, SchedulerEvent,
 };
 use gitforge_storage::FileStorage;
 use std::collections::{HashMap, HashSet};
@@ -733,6 +735,7 @@ async fn main() -> anyhow::Result<()> {
     // service — a silent observability defect (2026-11-02).
     let gauge_db = scheduler_db.clone();
     let gauge_metrics = metrics.clone();
+    let gauge_scheduler = scheduler_arc.clone();
     let gauge_shutdown = shutdown.clone();
     let _gauge_handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(GAUGE_REFRESH_SECS));
@@ -761,6 +764,21 @@ async fn main() -> anyhow::Result<()> {
                             tracing::warn!(%error, "gauge refresh: job count failed");
                         }
                     }
+                    // Host pressure and runner load come from live process
+                    // state, not the database. An unavailable PSI counter
+                    // leaves the last reading rather than reporting zero.
+                    let pressure = HostIoPressure::read_system();
+                    gauge_metrics.set_host_pressure(
+                        pressure.full_avg10_pct(),
+                        pressure.cpu_some_avg10_pct(),
+                    );
+                    let (active_jobs, capacity, oldest_lease_age_secs) =
+                        gauge_scheduler.runner_load_summary().await;
+                    gauge_metrics.set_runner_load(
+                        active_jobs,
+                        capacity,
+                        oldest_lease_age_secs,
+                    );
                 }
                 () = tokio::time::sleep(Duration::from_secs(1)) => {
                     if gauge_shutdown.load(Ordering::SeqCst) {

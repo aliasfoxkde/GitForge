@@ -242,6 +242,56 @@ impl Metrics {
         )?;
         registry.register(Box::new(db_pool_acquire_seconds.clone()))?;
 
+        // Host-pressure gauges (G1). Only gauges with a live source are
+        // registered: an always-zero export is a false reading.
+        let io_pressure_full_avg10_pct = IntGauge::new(
+            "gitforge_io_pressure_full_avg10_pct",
+            "Host I/O pressure stall (PSI full avg10), percent",
+        )?;
+        registry.register(Box::new(io_pressure_full_avg10_pct.clone()))?;
+
+        let cpu_pressure_some_avg10_pct = IntGauge::new(
+            "gitforge_cpu_pressure_some_avg10_pct",
+            "Host CPU pressure stall (PSI some avg10), percent",
+        )?;
+        registry.register(Box::new(cpu_pressure_some_avg10_pct.clone()))?;
+
+        let runner_active_jobs = IntGauge::new(
+            "gitforge_runner_active_jobs",
+            "Jobs currently assigned to a runner",
+        )?;
+        registry.register(Box::new(runner_active_jobs.clone()))?;
+
+        let runner_capacity = IntGauge::new(
+            "gitforge_runner_capacity",
+            "Aggregate advertised capacity of online runners",
+        )?;
+        registry.register(Box::new(runner_capacity.clone()))?;
+
+        let lease_age_seconds = IntGauge::new(
+            "gitforge_lease_age_seconds",
+            "Age of the oldest in-flight job assignment",
+        )?;
+        registry.register(Box::new(lease_age_seconds.clone()))?;
+
+        // Defined but deliberately unexported: these need a bounded disk
+        // measurement, and a walk inside a metrics scrape would itself be the
+        // I/O incident. They gain a source (and registration) with that source.
+        let artifact_bytes_total = IntGauge::new(
+            "gitforge_artifact_bytes_total",
+            "Total artifact bytes on disk",
+        )?;
+        let cache_bytes_total =
+            IntGauge::new("gitforge_cache_bytes_total", "Total cache bytes on disk")?;
+        let workspace_bytes_total = IntGauge::new(
+            "gitforge_workspace_bytes_total",
+            "Total workspace bytes on disk",
+        )?;
+        let job_log_bytes_total = IntGauge::new(
+            "gitforge_job_log_bytes_total",
+            "Total job-log bytes on disk",
+        )?;
+
         Ok(Self {
             registry,
             http_requests_total,
@@ -267,6 +317,15 @@ impl Metrics {
             db_write_duration_seconds,
             db_write_retries_total,
             db_pool_acquire_seconds,
+            io_pressure_full_avg10_pct,
+            cpu_pressure_some_avg10_pct,
+            runner_active_jobs,
+            runner_capacity,
+            artifact_bytes_total,
+            cache_bytes_total,
+            workspace_bytes_total,
+            job_log_bytes_total,
+            lease_age_seconds,
         })
     }
 
@@ -363,6 +422,28 @@ impl Metrics {
     /// Record time spent waiting for a pooled connection
     pub fn record_db_pool_acquire(&self, duration_secs: f64) {
         self.db_pool_acquire_seconds.observe(duration_secs);
+    }
+
+    /// Publish host PSI readings, rounded to whole percent. `None` leaves the
+    /// previous reading: an unreadable counter is not zero pressure.
+    pub fn set_host_pressure(
+        &self,
+        io_full_avg10_pct: Option<f64>,
+        cpu_some_avg10_pct: Option<f64>,
+    ) {
+        if let Some(value) = io_full_avg10_pct {
+            self.io_pressure_full_avg10_pct.set(value.round() as i64);
+        }
+        if let Some(value) = cpu_some_avg10_pct {
+            self.cpu_pressure_some_avg10_pct.set(value.round() as i64);
+        }
+    }
+
+    /// Publish aggregate runner load and the oldest assignment age.
+    pub fn set_runner_load(&self, active_jobs: i64, capacity: i64, oldest_lease_age_secs: i64) {
+        self.runner_active_jobs.set(active_jobs);
+        self.runner_capacity.set(capacity);
+        self.lease_age_seconds.set(oldest_lease_age_secs);
     }
 }
 
