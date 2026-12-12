@@ -41,6 +41,11 @@ const DEFAULT_HEARTBEAT_TIMEOUT_SECS: i64 = RUNNER_HEARTBEAT_OFFLINE_AFTER_SECS;
 /// can never consume the whole budget.
 pub const DEFAULT_JOB_FENCE_GRACE_SECS: i64 = 300;
 
+/// Minimum spacing between poll-triggered reconciliation passes. The
+/// dispatch tick runs every 5 s, so this window keeps runner polls from
+/// multiplying the tick while still allowing a prompt pass after enqueue.
+const POLL_RECONCILE_MIN_INTERVAL: Duration = Duration::from_secs(4);
+
 /// Per-lane concurrent-running caps (#338), read once from the
 /// environment at scheduler construction. `None` means unbounded — the
 /// only v1 lane caps that default on are Heavy (1 per runner, matching the
@@ -494,6 +499,13 @@ pub struct Scheduler {
     /// Prometheus collector (Gate 1 observability). `None` in tests that
     /// construct the scheduler directly; every emission is advisory.
     metrics: Option<Arc<Metrics>>,
+    /// Serializes poll-triggered reconciliation so N runner polls do not
+    /// become N full queue scans. The periodic dispatch tick still runs
+    /// unconditionally.
+    reconcile_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Completion time of the last poll-triggered reconciliation, for the
+    /// debounce window.
+    last_poll_reconcile: Arc<std::sync::Mutex<Option<Instant>>>,
 }
 
 impl Scheduler {
@@ -510,6 +522,8 @@ impl Scheduler {
             dispatch_wake: Arc::new(tokio::sync::Notify::new()),
             lane_limits: read_lane_limit_env(),
             metrics: None,
+            reconcile_gate: Arc::new(tokio::sync::Mutex::new(())),
+            last_poll_reconcile: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -526,6 +540,8 @@ impl Scheduler {
             dispatch_wake: Arc::new(tokio::sync::Notify::new()),
             lane_limits: read_lane_limit_env(),
             metrics: None,
+            reconcile_gate: Arc::new(tokio::sync::Mutex::new(())),
+            last_poll_reconcile: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -559,6 +575,8 @@ impl Scheduler {
             dispatch_wake: self.dispatch_wake,
             lane_limits: self.lane_limits,
             metrics: self.metrics,
+            reconcile_gate: self.reconcile_gate,
+            last_poll_reconcile: self.last_poll_reconcile,
         }
     }
 
@@ -1537,6 +1555,31 @@ impl Scheduler {
         }
 
         requeued
+    }
+
+    /// Poll-triggered reconciliation: at most one pass per debounce window,
+    /// and never two at once. Runner polls call this instead of
+    /// [`Self::process_queue`], so the number of runners no longer multiplies
+    /// full queue scans. The periodic dispatch tick keeps calling
+    /// `process_queue` directly.
+    pub async fn process_queue_coalesced(&self) {
+        let Ok(_pass) = self.reconcile_gate.try_lock() else {
+            return;
+        };
+        {
+            let last = self
+                .last_poll_reconcile
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if last.is_some_and(|at| at.elapsed() < POLL_RECONCILE_MIN_INTERVAL) {
+                return;
+            }
+        }
+        self.process_queue().await;
+        *self
+            .last_poll_reconcile
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
     }
 
     /// Try to assign jobs to available runners

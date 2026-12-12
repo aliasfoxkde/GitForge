@@ -717,8 +717,9 @@ async fn get_pending_jobs(
     State(state): State<SchedulerServerState>,
     Query(query): Query<PendingJobsQuery>,
 ) -> impl IntoResponse {
-    // Process queue to assign pending jobs
-    state.scheduler.process_queue().await;
+    // Coalesced: N runner polls must not become N full queue scans; the
+    // periodic dispatch tick still reconciles unconditionally.
+    state.scheduler.process_queue_coalesced().await;
 
     // Get jobs assigned to runners (these are pending execution)
     let assigned_jobs = state.scheduler.get_assigned_job_details().await;
