@@ -66,6 +66,7 @@ pub struct Metrics {
     pub workspace_bytes_total: IntGauge,
     pub job_log_bytes_total: IntGauge,
     pub lease_age_seconds: IntGauge,
+    pub storage_reclaimed_bytes_total: IntGauge,
 }
 
 impl Metrics {
@@ -285,23 +286,34 @@ impl Metrics {
         )?;
         registry.register(Box::new(lease_age_seconds.clone()))?;
 
-        // Defined but deliberately unexported: these need a bounded disk
-        // measurement, and a walk inside a metrics scrape would itself be the
-        // I/O incident. They gain a source (and registration) with that source.
+        // Storage surface bytes (G1): the bounded disk-usage walk now has
+        // a source — the CI gauge loop walks the roots off the async
+        // runtime — so these gauges are registered and exported like the
+        // rest. A walk inside a metrics scrape would itself be the I/O
+        // incident; the source keeps it out of the scrape path.
         let artifact_bytes_total = IntGauge::new(
             "gitforge_artifact_bytes_total",
             "Total artifact bytes on disk",
         )?;
+        registry.register(Box::new(artifact_bytes_total.clone()))?;
         let cache_bytes_total =
             IntGauge::new("gitforge_cache_bytes_total", "Total cache bytes on disk")?;
+        registry.register(Box::new(cache_bytes_total.clone()))?;
         let workspace_bytes_total = IntGauge::new(
             "gitforge_workspace_bytes_total",
             "Total workspace bytes on disk",
         )?;
+        registry.register(Box::new(workspace_bytes_total.clone()))?;
         let job_log_bytes_total = IntGauge::new(
             "gitforge_job_log_bytes_total",
             "Total job-log bytes on disk",
         )?;
+        registry.register(Box::new(job_log_bytes_total.clone()))?;
+        let storage_reclaimed_bytes_total = IntGauge::new(
+            "gitforge_storage_reclaimed_bytes_total",
+            "Total bytes reclaimed by storage retention sweeps since startup",
+        )?;
+        registry.register(Box::new(storage_reclaimed_bytes_total.clone()))?;
 
         Ok(Self {
             registry,
@@ -337,6 +349,7 @@ impl Metrics {
             workspace_bytes_total,
             job_log_bytes_total,
             lease_age_seconds,
+            storage_reclaimed_bytes_total,
         })
     }
 
