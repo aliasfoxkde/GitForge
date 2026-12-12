@@ -978,6 +978,9 @@ impl RunnerAgent {
 
         let sandbox = DockerSandbox::connect_required().await?;
         let executor = JobExecutor::new(pool_identity(&config)).await?;
+        // Local admission bound: the runner enforces its own advertised
+        // capacity even when a stale scheduler over-assigns.
+        let local_capacity = usize::try_from(config.capacity).unwrap_or(0);
 
         Ok(Self {
             config,
@@ -990,7 +993,7 @@ impl RunnerAgent {
             background_tasks: Arc::new(Mutex::new(Vec::new())),
             control_task_abort_handles: Arc::new(Mutex::new(Vec::new())),
             scheduler_lost: Arc::new(AtomicBool::new(false)),
-            active_jobs: ActiveJobRegistry::new(),
+            active_jobs: ActiveJobRegistry::with_capacity(local_capacity),
         })
     }
 
@@ -1126,6 +1129,11 @@ impl RunnerAgent {
         let runner_id = runner.id;
         tracing::info!("runner {} starting", runner_id);
 
+        // Scheduler pause state, refreshed from every heartbeat response.
+        // The fetch loop stops claiming new work while paused; running jobs
+        // are left to finish rather than killed.
+        let admission_paused = Arc::new(AtomicBool::new(false));
+
         // Start heartbeat loop
         let heartbeat_runner_id = runner_id;
         let heartbeat_interval = self.config.heartbeat_interval_secs;
@@ -1134,6 +1142,7 @@ impl RunnerAgent {
         let heartbeat_token = self.config.scheduler_token.clone();
         let is_running = self.is_running.clone();
         let scheduler_lost = self.scheduler_lost.clone();
+        let heartbeat_paused = admission_paused.clone();
         let heartbeat_handle = tokio::spawn(async move {
             let mut ticker = interval(Duration::from_secs(heartbeat_interval));
             let mut guard = HeartbeatGuard::default();
@@ -1153,6 +1162,16 @@ impl RunnerAgent {
                     Ok(response) => {
                         let status = response.status();
                         if status.is_success() {
+                            // The scheduler reports its pause state on every
+                            // beat. Honor it before claiming more work; a
+                            // failed parse leaves the previous state.
+                            if let Ok(body) = response.json::<serde_json::Value>().await {
+                                let paused = body
+                                    .get("paused")
+                                    .and_then(serde_json::Value::as_bool)
+                                    .unwrap_or(false);
+                                heartbeat_paused.store(paused, Ordering::SeqCst);
+                            }
                             HeartbeatOutcome::Delivered
                         } else if matches!(status.as_u16(), 401 | 403 | 404) {
                             HeartbeatOutcome::IdentityRejected(status.as_u16())
@@ -1215,6 +1234,7 @@ impl RunnerAgent {
         let is_running = self.is_running.clone();
         let executor = self.executor.clone();
         let active_jobs_for_loop = active_jobs.clone();
+        let fetch_paused = admission_paused.clone();
         let background_tasks = self.background_tasks.clone();
         let fetch_handle = tokio::spawn(async move {
             let mut ticker = interval(Duration::from_secs(fetch_interval));
@@ -1235,7 +1255,19 @@ impl RunnerAgent {
                     Ok(response) => {
                         if response.status().is_success() {
                             if let Ok(jobs) = response.json::<Vec<JobAssignment>>().await {
+                                if fetch_paused.load(Ordering::SeqCst) {
+                                    tracing::debug!(
+                                        "runner paused by scheduler; not claiming new jobs"
+                                    );
+                                    continue;
+                                }
                                 for job in jobs {
+                                    if active_jobs_for_loop.is_at_capacity().await {
+                                        tracing::debug!(
+                                            "runner at local capacity; leaving remaining assignments for a later poll"
+                                        );
+                                        break;
+                                    }
                                     tracing::debug!(
                                         "received job assignment: {} ({})",
                                         job.name,
