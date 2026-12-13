@@ -8,13 +8,14 @@
 # request by the "Poll/Report Build Status" job in gitforge-ci.yml.
 #
 # This file used to duplicate those gates as GitHub Actions jobs on the
-# self-hosted `gitforge-github` runner. That runner lives on the same host as
-# the GitForge CI workloads and the host build lease, so each mirror run
-# compiled the whole workspace twice: once in the container pipeline and once
-# here. The duplicate compiles starved the host build lease — on 2026-12-13
-# the backend-fixed release's coverage measurement sat behind "waiting for
-# host build admission" for the whole session because of it — and it also
-# bypassed the lease's workspace-build rule via GITHUB_ACTIONS=true.
+# self-hosted `gitforge-github` runner (fedora-gitforge-01, on the Fedora
+# host). Every mirror run therefore compiled the whole workspace twice: once
+# in the platform's container pipeline and once on the runner — for a gate
+# the platform already runs, and runs with more of it. The runner's own
+# compile load sat at a load average above 30 while it did so.
+#
+# (It did not compete with this host's build lease directly — the runner is
+# on Fedora — but it did duplicate the platform's work and its CI budget.)
 #
 # What stays here is the part that is cheap and NOT covered by the GitForge
 # pipeline: formatting, shell lint, workflow lint, the dependency security
@@ -45,8 +46,8 @@ env:
   CARGO_TERM_COLOR: always
   # Kept for the jobs that still install Rust tooling on the self-hosted
   # runner (cargo-audit, cargo-vet). No job here compiles the workspace, so
-  # the lease's workspace-build rule no longer applies; nothing in this file
-  # needs to defeat it.
+  # the host build lease's workspace-build rule has nothing to defeat; this
+  # file no longer needs to bypass it.
   GITHUB_ACTIONS: "true"
 
 jobs:
