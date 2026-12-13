@@ -44,6 +44,10 @@
 #   refreshed fuzz/Cargo.lock: the sqlx 0.9.1 bump and the stale fuzz
 #   lockfile both left tag 16 unable to resolve its own dependencies
 #   offline, so every cargo job on tag 16 failed in seconds.
+#   Tag 19 was built on Fedora from this branch's Cargo.lock after the
+#   serde_json 1.0.157 / p521 0.14.1 security bump: tag 18's baked
+#   registry did not carry the new crate versions, so the clippy job
+#   failed offline with "candidate versions found which didn't match".
 #   Rebuild and bump the tag whenever Cargo.lock changes or the baked
 #   tooling changes — a stale cache fails every cargo job in seconds with
 #   "candidate versions found which didn't match" (v11 baked the
@@ -78,7 +82,7 @@ trigger_on:
 environment: {}
 jobs:
   - name: detect-changes
-    image: dsc-ci-rust:18
+    image: dsc-ci-rust:19
     steps:
       - name: Enumerate changed files and classify
         # Populates CI_CHANGE_* vars used by downstream skip_if conditions.
@@ -87,7 +91,7 @@ jobs:
     timeout: 5m
 
   - name: lint
-    image: dsc-ci-rust:18
+    image: dsc-ci-rust:19
     needs: [detect-changes]
     steps:
       - name: Shellcheck (including extensionless ops scripts)
@@ -147,7 +151,7 @@ jobs:
     timeout: 10m
 
   - name: fmt
-    image: dsc-ci-rust:18
+    image: dsc-ci-rust:19
     needs: [lint]
     # Capability matching, exercised on the canonical pipeline: this job is
     # only schedulable on a runner whose advertised labels cover both
@@ -172,7 +176,7 @@ jobs:
     timeout: 15m
 
   - name: clippy
-    image: dsc-ci-rust:18
+    image: dsc-ci-rust:19
     needs: [fmt]
     cache:
       # Compiled-artifact cache: the runner bind-mounts a host directory
@@ -197,7 +201,7 @@ jobs:
     timeout: 60m
 
   - name: test
-    image: dsc-ci-rust:18
+    image: dsc-ci-rust:19
     needs: [clippy]
     cache:
       # Compiled-artifact cache: the runner bind-mounts a host directory
@@ -231,7 +235,7 @@ jobs:
     timeout: 90m
 
   - name: docker-integration
-    image: dsc-ci-rust:18
+    image: dsc-ci-rust:19
     needs: [test]
     cache:
       # Compiled-artifact cache: the runner bind-mounts a host directory
@@ -281,7 +285,7 @@ jobs:
     timeout: 30m
 
   - name: coverage
-    image: dsc-ci-rust:18
+    image: dsc-ci-rust:19
     needs: [docker-integration]
     cache:
       # Compiled-artifact cache: the runner bind-mounts a host directory
@@ -384,7 +388,7 @@ jobs:
     timeout: 90m
 
   - name: fuzz
-    image: dsc-ci-rust:18
+    image: dsc-ci-rust:19
     needs: [coverage]
     skip_if: '[[ "$CI_CHANGE_INCLUDE_CODE" == "1" || "$CI_CHANGE_INCLUDE_CRATES" == "1" ]]'
     steps:
@@ -419,7 +423,7 @@ jobs:
   - name: release-contract
     # The CI image already ships python3; reusing it avoids a second
     # image pull per run.
-    image: dsc-ci-rust:18
+    image: dsc-ci-rust:19
     needs: [coverage]
     steps:
       - name: Verify release bundle contract
