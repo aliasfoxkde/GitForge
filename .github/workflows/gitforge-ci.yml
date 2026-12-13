@@ -16,17 +16,18 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # GitHub-hosted runners cannot reach a private Fedora LAN address. Enable
-  # this workflow only after a reachable endpoint or self-hosted runner is
-  # deliberately configured at repository/organization scope.
+  # The GitForge platform is a private LAN service. The self-hosted runner
+  # that runs this workflow lives on the Fedora host, so the platform must
+  # be addressed by its LAN address — see the topology note in the
+  # publish-build job below. A GitHub-hosted runner cannot reach it at all,
+  # which is why this workflow requires the self-hosted runner.
   GITFORGE_ENABLED: ${{ vars.GITFORGE_ENABLED || 'false' }}
   GITFORGE_API_URL: ${{ vars.GITFORGE_API_URL || '' }}
-  GITFORGE_SCHEDULER_URL: ${{ vars.GITFORGE_SCHEDULER_URL || '' }}
   GITFORGE_REPO_ID: ${{ vars.GITFORGE_REPO_ID || '' }}
+  GITFORGE_API_USER: ${{ vars.GITFORGE_API_USER || '' }}
   GITFORGE_POLL_TIMEOUT_SECONDS: ${{ vars.GITFORGE_POLL_TIMEOUT_SECONDS || '1800' }}
   GITFORGE_POLL_INTERVAL_SECONDS: ${{ vars.GITFORGE_POLL_INTERVAL_SECONDS || '15' }}
-  GITFORGE_API_TOKEN: ${{ secrets.GITFORGE_API_TOKEN }}
-  GITFORGE_CI_TRIGGER_TOKEN: ${{ secrets.GITFORGE_CI_TRIGGER_TOKEN }}
+  GITFORGE_API_PASSWORD: ${{ secrets.GITFORGE_API_PASSWORD }}
 
 permissions:
   contents: read
@@ -66,15 +67,35 @@ jobs:
       commit: ${{ steps.publish.outputs.commit }}
       build_status: ${{ steps.publish.outputs.status }}
       target_ref: ${{ steps.publish.outputs.target_ref }}
+      api_token: ${{ steps.mint.outputs.api_token }}
     steps:
+      # Topology (2026-12-13, corrected):
+      #
+      #   * the self-hosted runner `gitforge-github` runs on the **Fedora**
+      #     host, so `127.0.0.1` from a job is Fedora's own machine;
+      #   * the **authoritative** GitForge platform runs on the SWARMONE
+      #     host, reachable from the runner as `192.168.1.201`;
+      #   * Fedora also runs a *second* GitForge instance (the audit
+      #     instance, its own database and its own repository ids) — its
+      #     `gitforge` repository ids differ from the platform's, and it
+      #     has no `mkinney` repository at all.
+      #
+      # Pointing these variables at `127.0.0.1` therefore addressed the
+      # audit instance, where `GITFORGE_REPO_ID` did not exist and the
+      # status credential was rejected — the failure class the mirror's two
+      # status jobs kept hitting. The platform is addressed by its LAN
+      # address, and the repository id names the platform's repository.
+      #
+      # The API credential is minted per run from the account password
+      # instead of being a stored token: access tokens expire after 7 days,
+      # so a stored token would silently break the bridge every week.
       - name: Validate GitForge configuration
         run: |
           set -euo pipefail
           : "${GITFORGE_API_URL:?GITFORGE_API_URL is required}"
-          : "${GITFORGE_SCHEDULER_URL:?GITFORGE_SCHEDULER_URL is required}"
           : "${GITFORGE_REPO_ID:?GITFORGE_REPO_ID is required (GitForge UUID, not GitHub repository_id)}"
-          : "${GITFORGE_API_TOKEN:?GITFORGE_API_TOKEN is required}"
-          : "${GITFORGE_CI_TRIGGER_TOKEN:?GITFORGE_CI_TRIGGER_TOKEN is required (scheduler trigger credential)}"
+          : "${GITFORGE_API_USER:?GITFORGE_API_USER is required}"
+          : "${GITFORGE_API_PASSWORD:?GITFORGE_API_PASSWORD is required}"
           : "${GITFORGE_GIT_URL:?GITFORGE_GIT_URL is required (the GitForge repository that holds the code)}"
           : "${GITFORGE_GIT_USERNAME:?GITFORGE_GIT_USERNAME is required}"
           : "${GITFORGE_GIT_TOKEN:?GITFORGE_GIT_TOKEN is required}"
@@ -90,6 +111,29 @@ jobs:
             echo "GITFORGE_POLL_INTERVAL_SECONDS must be a positive integer" >&2
             exit 1
           }
+      # Mint a short-lived API token for this run. The token is passed to
+      # the poll job as a step output; it is never echoed into the log.
+      - name: Mint a GitForge API token
+        id: mint
+        env:
+          GITFORGE_API_URL: ${{ vars.GITFORGE_API_URL }}
+          GITFORGE_API_USER: ${{ vars.GITFORGE_API_USER }}
+          GITFORGE_API_PASSWORD: ${{ secrets.GITFORGE_API_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # The payload travels on stdin: a command line would expose the
+          # password in the process list of the runner.
+          TOKEN=$(jq -n --arg u "$GITFORGE_API_USER" --arg p "$GITFORGE_API_PASSWORD" \
+                    '{username:$u,password:$p}' \
+                  | curl --silent --show-error --fail-with-body --max-time 30 \
+                      -X POST "$GITFORGE_API_URL/auth/login" \
+                      -H 'Content-Type: application/json' --data @- \
+                  | jq -r '.token // empty')
+          if [ -z "$TOKEN" ]; then
+            echo "GitForge login did not return a token; check GITFORGE_API_USER/GITFORGE_API_PASSWORD" >&2
+            exit 1
+          fi
+          echo "api_token=$TOKEN" >> "$GITHUB_OUTPUT"
       - name: Publish the commit to GitForge
         id: publish
         env:
@@ -155,6 +199,9 @@ jobs:
     steps:
       - name: Poll for build completion
         id: poll
+        env:
+          # The token minted by the publish job for this run.
+          GITFORGE_API_TOKEN: ${{ needs.publish-build.outputs.api_token }}
         run: |
           set -euo pipefail
           echo "Build enqueued, polling GitForge for status..."
