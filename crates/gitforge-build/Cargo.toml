@@ -27,7 +27,6 @@ tracing-subscriber = { workspace = true }
 # Utilities
 anyhow = { workspace = true }
 uuid = { workspace = true }
-futures = { workspace = true }
 bytes = { workspace = true }
 
 # Process group management for proper signal handling

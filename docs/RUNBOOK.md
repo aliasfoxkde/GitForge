@@ -60,7 +60,7 @@ JWT_SECRET=your-secret PORT=42780 ./target/release/api
 - `JWT_SECRET` - Secret for JWT token signing (required)
 - `PORT` - API listen port (default: `42780`)
 - `DATABASE_URL` - SQLite database URL (e.g. `sqlite:/data/gitforge.db?mode=rwc`)
-- `GITFORGE_CI_TRIGGER_URL` - CI trigger endpoint used by Git-server after a successful push
+- `GITFORGE_CI_TRIGGER_URL` - CI trigger endpoint used by Git-server after a successful push. Must equal the pinned loopback endpoint `http://127.0.0.1:42781/pipelines/trigger` (validated at startup; non-loopback origins are refused by design). If unset/empty, the trigger client is disabled.
 - `GITFORGE_CI_TRIGGER_TOKEN` - bearer token matching CI's `GITFORGE_TRIGGER_TOKEN`
 
 **Endpoints:**

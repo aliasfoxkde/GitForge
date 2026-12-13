@@ -614,6 +614,7 @@ async fn main() -> anyhow::Result<()> {
     let watchdog_db = scheduler_db.clone();
     let watchdog_registry = pipeline_registry.clone();
     let watchdog_workspaces = run_workspace_paths.clone();
+    let watchdog_scheduler = scheduler_arc.clone();
     let watchdog_shutdown = shutdown.clone();
     let _timeout_handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(JOB_TIMEOUT_SWEEP_SECS));
@@ -707,7 +708,13 @@ async fn main() -> anyhow::Result<()> {
                     // terminal; converge those engines the same way the
                     // timeout mirror above does, then let the finalizer
                     // settle any run this completes.
-                    reconcile_fenced_engines(&watchdog_registry, &watchdog_db).await;
+                    reconcile_fenced_engines(
+                        &watchdog_registry,
+                        &watchdog_db,
+                        &watchdog_scheduler,
+                        &watchdog_workspaces,
+                    )
+                    .await;
                 }
                 () = tokio::time::sleep(Duration::from_secs(1)) => {
                     if watchdog_shutdown.load(Ordering::SeqCst) {
@@ -2026,13 +2033,34 @@ async fn prepare_run_workspace(
         let mut clean = tokio::process::Command::new("git");
         clean.arg("-C").arg(&workspace).args(["clean", "-fdx"]);
         let clean = run_git_output(clean, "adopt clean", workspace_prep_timeout()).await?;
-        if !clean.status.success() {
-            return Err(anyhow::anyhow!(
-                "workspace for run {run_id} adopted but could not be cleaned: {}",
-                String::from_utf8_lossy(&clean.stderr).trim()
-            ));
+        let clean_stderr = String::from_utf8_lossy(&clean.stderr).trim().to_string();
+        match classify_adopt_clean(clean.status.success(), &clean_stderr) {
+            AdoptClean::Complete => {
+                tracing::info!(run = %run_id, commit = %commit_hash, "adopted existing run workspace");
+            }
+            // Leftovers the ci cannot remove belong to the runner's uid on the
+            // shared workspace volume: the runner's own cleanup chowns the
+            // tree to its uid, and the ci runs as a different account, so
+            // files it may not unlink stay in place. The tracked tree is
+            // already forced to the run's commit above, so the leftovers are
+            // inert artifacts. Failing the whole rebuild over them loses the
+            // run - the engine never registers and the run is graded failed
+            // with a complete workspace sitting right there (the 2026-09-25
+            // incident). Report them and continue.
+            AdoptClean::Incomplete(leftovers) => {
+                tracing::warn!(
+                    run = %run_id,
+                    commit = %commit_hash,
+                    leftovers = %leftovers,
+                    "workspace adopted; leftovers that could not be removed stay in place"
+                );
+            }
+            AdoptClean::Fatal(stderr) => {
+                return Err(anyhow::anyhow!(
+                    "workspace for run {run_id} adopted but could not be cleaned: {stderr}"
+                ));
+            }
         }
-        tracing::info!(run = %run_id, commit = %commit_hash, "adopted existing run workspace");
         return Ok(workspace.to_string_lossy().into_owned());
     }
 
@@ -2171,6 +2199,94 @@ fn object_cache_path(repo_id: gitforge_common::RepoId) -> std::path::PathBuf {
     workspace_root().join("_objects").join(repo_id.to_string())
 }
 
+/// The clone argument sets [`mirror_clone`] tries, in order.
+///
+/// A local clone hardlinks the object store when the filesystem allows it,
+/// which is much cheaper than copying it. A filesystem that cannot back the
+/// hardlink fails the clone outright, so the last attempt always copies.
+fn mirror_clone_attempts(hardlinks: bool) -> Vec<Vec<&'static str>> {
+    if hardlinks {
+        vec![
+            vec!["clone", "--mirror"],
+            vec!["clone", "--mirror", "--no-hardlinks"],
+        ]
+    } else {
+        vec![vec!["clone", "--mirror", "--no-hardlinks"]]
+    }
+}
+
+/// Report whether `dir` can back a hardlink that git accepts.
+///
+/// git hardlinks a local clone's object store and then verifies that the
+/// link and the source are the same file. Some FUSE and network mounts (the
+/// runner's sshfs workspace among them) let `link()` succeed while
+/// reporting a different inode for the link, which git rejects with
+/// "hardlink different from source". Probe the same way so the caller
+/// copies instead of failing.
+fn hardlinks_supported(dir: &std::path::Path) -> bool {
+    let source = dir.join(".gitforge-hardlink-probe-source");
+    let link = dir.join(".gitforge-hardlink-probe-link");
+    let _ = std::fs::remove_file(&source);
+    let _ = std::fs::remove_file(&link);
+    if std::fs::write(&source, b"probe").is_err() {
+        return false;
+    }
+    let linked = std::fs::hard_link(&source, &link).is_ok();
+    let same_file = match (std::fs::metadata(&source), std::fs::metadata(&link)) {
+        (Ok(source), Ok(link)) => same_inode(&source, &link),
+        _ => false,
+    };
+    let _ = std::fs::remove_file(&source);
+    let _ = std::fs::remove_file(&link);
+    linked && same_file
+}
+
+#[cfg(unix)]
+fn same_inode(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    left.ino() == right.ino()
+}
+
+#[cfg(not(unix))]
+fn same_inode(_left: &std::fs::Metadata, _right: &std::fs::Metadata) -> bool {
+    true
+}
+
+/// Mirror-clone `source` into `target`, copying when the filesystem cannot
+/// back a hardlink.
+///
+/// The copy path is slower but correct, so a workspace on a filesystem that
+/// cannot hardlink still gets a seeded object cache instead of a failed
+/// clone.
+async fn mirror_clone(
+    source: &std::path::Path,
+    target: &std::path::Path,
+    step: &str,
+) -> anyhow::Result<()> {
+    let parent = target.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let attempts = mirror_clone_attempts(hardlinks_supported(parent));
+    let mut last_error = String::new();
+    for (index, args) in attempts.iter().enumerate() {
+        let _ = tokio::fs::remove_dir_all(target).await;
+        let mut clone = tokio::process::Command::new("git");
+        clone.args(args).arg(source.as_os_str()).arg(target);
+        let output = run_git_output(clone, step, workspace_prep_timeout()).await?;
+        if output.status.success() {
+            return Ok(());
+        }
+        last_error = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if index + 1 < attempts.len() {
+            tracing::warn!(
+                step,
+                error = %last_error,
+                "mirror clone failed; retrying without hardlinks"
+            );
+        }
+    }
+    let _ = tokio::fs::remove_dir_all(target).await;
+    anyhow::bail!("{step} failed: {last_error}")
+}
+
 /// Bring the per-repo object cache up to date with the bare repository.
 ///
 /// First use creates the cache as a bare clone (one full transfer, once);
@@ -2184,6 +2300,17 @@ async fn refresh_object_cache(
     run_id: gitforge_common::PipelineRunId,
 ) -> anyhow::Result<()> {
     if tokio::fs::try_exists(cache).await? {
+        // A cache without its object store is corrupt regardless of what
+        // the installed git does with a fetch against it (newer git
+        // recreates the missing objects directory and the fetch succeeds).
+        // Treat it as unusable so the caller falls back to the slow path.
+        let objects = cache.join("objects");
+        if !tokio::fs::try_exists(&objects).await? {
+            anyhow::bail!(
+                "object cache is missing its object store: {}",
+                objects.display()
+            );
+        }
         let mut fetch = tokio::process::Command::new("git");
         fetch
             .arg("-C")
@@ -2204,18 +2331,7 @@ async fn refresh_object_cache(
         }
         let staged = cache.with_extension("cloning");
         let _ = tokio::fs::remove_dir_all(&staged).await;
-        let mut seed = tokio::process::Command::new("git");
-        seed.args(["clone", "--mirror"])
-            .arg(source.as_os_str())
-            .arg(&staged);
-        let seed = run_git_output(seed, "cache seed clone", workspace_prep_timeout()).await?;
-        if !seed.status.success() {
-            let _ = tokio::fs::remove_dir_all(&staged).await;
-            anyhow::bail!(
-                "object cache seed clone failed: {}",
-                String::from_utf8_lossy(&seed.stderr).trim()
-            );
-        }
+        mirror_clone(source, &staged, "object cache seed clone").await?;
         tokio::fs::rename(&staged, cache)
             .await
             .map_err(|error| anyhow::anyhow!("object cache rename failed: {error}"))?;
@@ -2242,22 +2358,9 @@ async fn seed_object_cache(
     if let Some(parent) = target.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let mut seed = tokio::process::Command::new("git");
-    seed.args(["clone", "--mirror"])
-        .arg(workspace.as_os_str())
-        .arg(cache);
-    let seed = run_git_output(
-        seed,
-        "cache mirror from workspace",
-        workspace_prep_timeout(),
-    )
-    .await?;
-    if !seed.status.success() {
+    if let Err(error) = mirror_clone(workspace, cache, "object cache mirror clone").await {
         let _ = tokio::fs::remove_dir_all(cache).await;
-        anyhow::bail!(
-            "object cache mirror clone failed: {}",
-            String::from_utf8_lossy(&seed.stderr).trim()
-        );
+        return Err(error);
     }
     tracing::info!(run = %run_id, cache = %cache.display(), "seeded object cache from workspace");
     Ok(())
@@ -2284,6 +2387,34 @@ fn parse_workspace_prep_timeout(value: Option<String>) -> Duration {
 /// `output()` future is dropped, and without the kill flag the child would
 /// outlive its future and keep cloning — the exact unbounded state this
 /// helper exists to prevent.
+/// How the adopt-path workspace clean ended.
+///
+/// `git clean -fdx` reports two very different failures. A hard error
+/// (`fatal:`) means the tree could not be cleaned at all and the rebuild
+/// must not proceed. A removal failure (`warning: failed to remove ...:
+/// Permission denied`) means only that some leftovers belong to an account
+/// this process may not touch; the tracked tree is already at the run's
+/// commit and the leftovers are inert artifacts.
+#[derive(Debug, PartialEq, Eq)]
+enum AdoptClean {
+    /// Every leftover was removed.
+    Complete,
+    /// Some leftovers could not be removed and stay in place.
+    Incomplete(String),
+    /// The clean failed outright.
+    Fatal(String),
+}
+
+fn classify_adopt_clean(success: bool, stderr: &str) -> AdoptClean {
+    if success {
+        return AdoptClean::Complete;
+    }
+    if stderr.contains("fatal:") {
+        return AdoptClean::Fatal(stderr.to_string());
+    }
+    AdoptClean::Incomplete(stderr.to_string())
+}
+
 async fn run_git_output(
     mut command: tokio::process::Command,
     step: &str,
@@ -2953,6 +3084,10 @@ async fn handle_push_event(
 async fn reconcile_fenced_engines(
     registry: &tokio::sync::RwLock<PipelineRegistry>,
     db: &Option<gitforge_db::Pool>,
+    scheduler: &Arc<Scheduler>,
+    run_workspace_paths: &Arc<
+        std::sync::Mutex<HashMap<gitforge_common::PipelineRunId, Option<String>>>,
+    >,
 ) -> usize {
     let Some(pool) = db.as_ref() else {
         return 0;
@@ -2962,10 +3097,14 @@ async fn reconcile_fenced_engines(
     for engine in engines.values() {
         let state = engine.state().await;
         let mut statuses: HashMap<gitforge_common::JobId, String> = HashMap::new();
+        let mut receipts: HashMap<gitforge_common::JobId, String> = HashMap::new();
         for job_id in state.jobs.keys() {
             match gitforge_db::queries::JobQueries::get(pool, *job_id).await {
                 Ok(Some(job)) => {
                     statuses.insert(*job_id, job.status);
+                    if let Some(result_json) = job.result_json {
+                        receipts.insert(*job_id, result_json);
+                    }
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -2973,13 +3112,26 @@ async fn reconcile_fenced_engines(
                 }
             }
         }
+        let mut succeeded: Vec<gitforge_common::JobId> = Vec::new();
         for (job_id, action) in fence_actions(&state, &statuses) {
+            // The durable receipt is the runner's own report. A row the
+            // scheduler fenced itself carries no exit code, so the fence's
+            // own attribution stands for it; a row written by a
+            // lease-verified completion carries the runner's real exit
+            // code and error, and the mirror has to agree with the durable
+            // truth rather than blame a runner that reported correctly.
+            let verdict = receipts
+                .get(&job_id)
+                .and_then(|receipt| receipt_verdict(receipt));
             let result = match action {
-                FenceAction::Fail => {
-                    engine
-                        .fail_job(job_id, 137, "runner lost while job was running".to_string())
-                        .await
-                }
+                FenceAction::Fail => match verdict {
+                    Some((exit_code, error)) => engine.fail_job(job_id, exit_code, error).await,
+                    None => {
+                        engine
+                            .fail_job(job_id, 137, "runner lost while job was running".to_string())
+                            .await
+                    }
+                },
                 FenceAction::Timeout => engine.timeout_job(job_id).await,
                 FenceAction::Cancel => engine.cancel_job(job_id).await,
                 // The durable row is only written by a lease-verified
@@ -2991,6 +3143,9 @@ async fn reconcile_fenced_engines(
             match result {
                 Ok(()) => {
                     reconciled += 1;
+                    if action == FenceAction::Succeed {
+                        succeeded.push(job_id);
+                    }
                     tracing::warn!(%job_id, "engine job reconciled after scheduler fence");
                 }
                 Err(error) => {
@@ -2998,8 +3153,80 @@ async fn reconcile_fenced_engines(
                 }
             }
         }
+        if succeeded.is_empty() {
+            continue;
+        }
+        // The receipt's `CI_CHANGE_*` variables are the only source the
+        // `skip_if` expressions are evaluated against downstream, and the
+        // durable row already carries them. The completion path merges
+        // them before releasing the tail; a job recovered through the
+        // fence has to do the same, or every gated downstream job is
+        // pruned by an expression that saw an unset variable.
+        for job_id in &succeeded {
+            merge_completed_job_env(engine, db.as_ref(), *job_id).await;
+        }
+        if let Err(error) = engine.queue_ready_jobs().await {
+            tracing::warn!(%error, "fence reconciliation could not queue downstream jobs");
+        }
+        persist_skipped_job_rows(db.as_ref(), engine).await;
+        // The released tail needs a durable row and a dispatch, not just a
+        // mirror state, or the run stays short of the jobs it owes.
+        let state = engine.state().await;
+        let workspace_path = run_workspace_paths
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&state.run_id)
+            .cloned()
+            .flatten();
+        enqueue_ready_jobs(
+            scheduler,
+            engine,
+            state.run_id,
+            state.repo_id,
+            workspace_path,
+        )
+        .await;
     }
     reconciled
+}
+
+/// Read a job's durable receipt and return the verdict it carries.
+///
+/// The receipt is the runner's own report, written by the lease-verified
+/// completion before the completion event is published, so it is the
+/// authoritative account of why the job failed. A row that carries no
+/// receipt has nothing to attribute the failure to.
+async fn receipt_verdict_for_job(
+    pool: Option<&gitforge_db::Pool>,
+    job_id: gitforge_common::JobId,
+) -> Option<(i32, String)> {
+    let pool = pool?;
+    let job = match gitforge_db::queries::JobQueries::get(pool, job_id).await {
+        Ok(Some(job)) => job,
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::warn!(%error, %job_id, "failed to read job receipt");
+            return None;
+        }
+    };
+    receipt_verdict(job.result_json.as_deref()?)
+}
+
+/// Read the exit code and error a job's durable receipt carries.
+///
+/// The receipt is the runner's own report, written by a lease-verified
+/// completion before the completion event is published. A row the
+/// scheduler fenced itself carries no exit code, so this returns `None`
+/// for it and the fence's own attribution stands.
+fn receipt_verdict(result_json: &str) -> Option<(i32, String)> {
+    let value: serde_json::Value = serde_json::from_str(result_json).ok()?;
+    let exit_code = value.get("exit_code").and_then(serde_json::Value::as_i64)? as i32;
+    let error = value
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("runner reported failure")
+        .to_string();
+    Some((exit_code, error))
 }
 
 /// Merge the `CI_CHANGE_*` variables a completed job published into the
@@ -3078,7 +3305,7 @@ async fn run_scheduler_event_consumer(
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
             Err(_) => break,
         };
-        let (job_id, pipeline_run_id, runner_id, success, outcome) = match event {
+        let (job_id, pipeline_run_id, runner_id, _success, outcome) = match event {
             SchedulerEvent::JobAssigned {
                 job_id,
                 runner_id,
@@ -3129,19 +3356,26 @@ async fn run_scheduler_event_consumer(
             );
             continue;
         };
+        // The dispatch replay moves the mirror to `Running`, where the
+        // outcome transition is legal. A failure here must not drop the
+        // runner's report: the durable row already carries the outcome and
+        // the mirror has to converge on it, so the replay error is
+        // reported and the outcome is applied regardless. The recovery
+        // paths (the fence reconciliation and the periodic redrive)
+        // converge a mirror the replay could not move.
         if let Err(error) = engine.assign_job(job_id, runner_id).await {
-            tracing::error!(%job_id, %error, "failed to mark completed job assigned");
-            continue;
+            tracing::warn!(%job_id, %error, "failed to mark completed job assigned");
         }
         if let Err(error) = engine.start_job(job_id).await {
-            tracing::error!(%job_id, %error, "failed to mark completed job running");
-            continue;
+            tracing::warn!(%job_id, %error, "failed to mark completed job running");
         }
         match outcome {
             gitforge_scheduler::assigner::JobOutcome::Succeeded => {
                 if let Err(error) = engine.succeed_job(job_id, 0).await {
+                    // The outcome is already durable. A mirror that refuses
+                    // the transition must not cost the run its receipt merge
+                    // and its downstream release.
                     tracing::error!(%job_id, %error, "failed to mark job succeeded");
-                    continue;
                 }
                 // The job's receipt is the only source of the CI_CHANGE_* vars
                 // that `skip_if` conditions are evaluated against. Merging them
@@ -3158,6 +3392,20 @@ async fn run_scheduler_event_consumer(
             gitforge_scheduler::assigner::JobOutcome::InfrastructureFailure => {
                 if let Err(error) = engine.fail_infrastructure_job(job_id, -1).await {
                     tracing::error!(%job_id, %error, "failed to mark job infrastructure failure");
+                }
+            }
+            gitforge_scheduler::assigner::JobOutcome::Failed => {
+                // The runner's own report is the attribution. Its exit code
+                // and its error message are already durable in the job's
+                // receipt, and replacing them with a generic default hides
+                // why the job failed: a job the runner killed with 137 is
+                // a different failure from an exit code of -1, and the
+                // mirror would disagree with the row the API reads.
+                let (exit_code, error) = receipt_verdict_for_job(scheduler_db.as_ref(), job_id)
+                    .await
+                    .unwrap_or((-1, "runner reported failure".to_string()));
+                if let Err(error) = engine.fail_job(job_id, exit_code, error).await {
+                    tracing::error!(%job_id, %error, "failed to mark job failed");
                 }
             }
             _ => {
@@ -3369,6 +3617,12 @@ fn execution_plan(
         // it), so carrying it verbatim here is safe: `None` for every job
         // of a flag-off deployment.
         fault: definition.fault,
+        // The capability requirement is part of the job's contract: a job
+        // that declares `runs_on` may only be dispatched to a runner whose
+        // advertised labels cover every requirement. Carrying an empty list
+        // here made every job match every runner, so the scheduler's
+        // capability gate was never applied in production (2026-12-10).
+        runs_on: definition.runs_on.clone(),
     }
 }
 
@@ -3440,13 +3694,7 @@ async fn persist_planned_jobs(
         let definition = engine
             .job_definition(*job_id)
             .ok_or_else(|| anyhow::anyhow!("missing definition for planned job {name}"))?;
-        let plan = execution_plan(&definition, workspace_path);
-        let mut db_job = gitforge_db::models::Job::new(run_id, name.clone());
-        db_job.id = *job_id;
-        db_job.commands = plan.commands;
-        db_job.image = plan.image;
-        db_job.working_dir = plan.working_dir;
-        db_job.timeout_secs = plan.timeout_secs;
+        let db_job = planned_job_row(&definition, run_id, name.clone(), *job_id, workspace_path);
         // Durable-write discipline (F21/F23): losing one row to a transient
         // busy aborts the whole loop and strands a half-planned run (the
         // caller fails it), so each row fights contention instead.
@@ -3466,6 +3714,31 @@ async fn persist_planned_jobs(
     }
     tracing::info!(run = %run_id, planned = planned.len(), "persisted planned job rows");
     Ok(planned.len())
+}
+
+/// Build the durable `pending` row for one planned job.
+///
+/// The row carries the whole execution definition, including the job's
+/// capability requirement: the scheduler's row-level recovery
+/// (`load_pending_jobs`) rebuilds a job's definition from the durable row,
+/// so a row written without `runs_on` would dispatch on a runner that
+/// cannot satisfy the requirement after a control-plane restart (2026-12-10).
+fn planned_job_row(
+    definition: &JobDefinition,
+    run_id: gitforge_common::PipelineRunId,
+    name: String,
+    job_id: gitforge_common::JobId,
+    workspace_path: Option<&str>,
+) -> gitforge_db::models::Job {
+    let plan = execution_plan(definition, workspace_path);
+    let mut db_job = gitforge_db::models::Job::new(run_id, name);
+    db_job.id = job_id;
+    db_job.commands = plan.commands;
+    db_job.image = plan.image;
+    db_job.working_dir = plan.working_dir;
+    db_job.timeout_secs = plan.timeout_secs;
+    db_job.runs_on = plan.runs_on.clone();
+    db_job
 }
 
 /// Rebuild live engines for runs a previous process left behind.
@@ -3836,6 +4109,7 @@ fn create_default_pipeline(repo_id: &str) -> PipelineDefinition {
                 cache: None,
                 lane: Default::default(),
                 fault: None,
+                runs_on: Vec::new(),
             },
             JobDefinition {
                 name: "test".to_string(),
@@ -3856,6 +4130,7 @@ fn create_default_pipeline(repo_id: &str) -> PipelineDefinition {
                 cache: None,
                 lane: Default::default(),
                 fault: None,
+                runs_on: Vec::new(),
             },
         ],
     }
@@ -3974,6 +4249,7 @@ mod tests {
             cache: None,
             lane: Default::default(),
             fault: None,
+            runs_on: Vec::new(),
         };
         definition
             .env
@@ -3986,6 +4262,86 @@ mod tests {
             plan.env.get("CARGO_TARGET_DIR"),
             Some(&"/cargo-target".to_string())
         );
+    }
+
+    #[test]
+    fn execution_plan_carries_runner_capability_requirements() {
+        // The scheduler can only apply the capability gate when the job's
+        // `runs_on` requirement reaches it. An empty list here means every
+        // runner satisfies every job.
+        let mut definition = JobDefinition {
+            name: "fmt".to_string(),
+            image: "dsc-ci-rust:18".to_string(),
+            needs: vec![],
+            env: HashMap::new(),
+            steps: vec![StepDefinition {
+                name: "run".to_string(),
+                run: "cargo fmt --all -- --check".to_string(),
+                env: None,
+                working_directory: None,
+                condition: None,
+            }],
+            timeout: None,
+            retry: None,
+            skip_if: None,
+            volumes: vec![],
+            cache: None,
+            lane: Default::default(),
+            fault: None,
+            runs_on: vec!["fedora".to_string(), "docker".to_string()],
+        };
+
+        let plan = execution_plan(&definition, None);
+        assert_eq!(
+            plan.runs_on,
+            vec!["fedora".to_string(), "docker".to_string()]
+        );
+
+        definition.runs_on.clear();
+        assert!(execution_plan(&definition, None).runs_on.is_empty());
+    }
+
+    #[test]
+    fn planned_job_row_carries_runner_capability_requirements() {
+        // The planned row is written before any job is enqueued, and the
+        // scheduler's row-level recovery rebuilds a job's definition from
+        // it. A row without `runs_on` would therefore dispatch on any
+        // runner after a control-plane restart, bypassing the capability
+        // gate the enqueue path enforces.
+        let definition = JobDefinition {
+            name: "fmt".to_string(),
+            image: "dsc-ci-rust:18".to_string(),
+            needs: vec![],
+            env: HashMap::new(),
+            steps: vec![StepDefinition {
+                name: "run".to_string(),
+                run: "cargo fmt --all -- --check".to_string(),
+                env: None,
+                working_directory: None,
+                condition: None,
+            }],
+            timeout: None,
+            retry: None,
+            skip_if: None,
+            volumes: vec![],
+            cache: None,
+            lane: Default::default(),
+            fault: None,
+            runs_on: vec!["fedora".to_string(), "docker".to_string()],
+        };
+
+        let run_id = gitforge_common::PipelineRunId::new();
+        let job_id = gitforge_common::JobId::new();
+        let row = planned_job_row(&definition, run_id, "fmt".to_string(), job_id, None);
+        assert_eq!(
+            row.runs_on,
+            vec!["fedora".to_string(), "docker".to_string()]
+        );
+
+        let mut unrestricted = definition;
+        unrestricted.runs_on.clear();
+        let row = planned_job_row(&unrestricted, run_id, "fmt".to_string(), job_id, None);
+        assert!(row.runs_on.is_empty());
     }
 
     #[test]
@@ -4014,6 +4370,32 @@ mod tests {
             _ => None,
         });
         assert_eq!(token.as_deref(), Some("compatibility"));
+    }
+
+    #[test]
+    fn adopt_clean_succeeds_when_the_leftovers_are_removed() {
+        assert_eq!(classify_adopt_clean(true, ""), AdoptClean::Complete);
+    }
+
+    #[test]
+    fn adopt_clean_keeps_leftovers_it_may_not_remove() {
+        // The runner owns the workspace tree on the shared volume; the ci
+        // runs as another account and cannot unlink inside it. The run has
+        // to continue: the tracked tree is already at the run's commit.
+        let stderr = "warning: failed to remove target/debug/.cargo-build-lock: Permission denied";
+        assert_eq!(
+            classify_adopt_clean(false, stderr),
+            AdoptClean::Incomplete(stderr.to_string())
+        );
+    }
+
+    #[test]
+    fn adopt_clean_stays_fatal_on_a_hard_git_error() {
+        let stderr = "fatal: not a git repository: '/workspace'";
+        assert_eq!(
+            classify_adopt_clean(false, stderr),
+            AdoptClean::Fatal(stderr.to_string())
+        );
     }
 
     #[test]
@@ -4924,6 +5306,7 @@ mod tests {
             cache: None,
             lane: Default::default(),
             fault: None,
+            runs_on: Vec::new(),
         };
         let definition = PipelineDefinition {
             name: "planning-test".to_string(),
@@ -5168,6 +5551,7 @@ mod tests {
             cache: None,
             lane: Default::default(),
             fault: None,
+            runs_on: Vec::new(),
         };
         let definition = PipelineDefinition {
             name: "stall-test".to_string(),
@@ -6516,6 +6900,7 @@ jobs:
             cache: None,
             lane: Default::default(),
             fault: None,
+            runs_on: Vec::new(),
         };
         PipelineDefinition {
             name: "push-base-pipeline".to_string(),
@@ -7047,6 +7432,7 @@ jobs:
                     cache: None,
                     lane: Default::default(),
                     fault: None,
+                    runs_on: Vec::new(),
                 },
                 JobDefinition {
                     name: "clippy".to_string(),
@@ -7061,6 +7447,7 @@ jobs:
                     cache: None,
                     lane: Default::default(),
                     fault: None,
+                    runs_on: Vec::new(),
                 },
             ],
         }
@@ -7108,9 +7495,7 @@ jobs:
     async fn test_completed_receipt_feeds_the_skip_environment() {
         let (pool, repo_id) = test_pool_with_repository("/tmp/gated-repo".to_string()).await;
         let pipeline_id = gitforge_common::PipelineId::new();
-        let definition = gated_definition(Some(
-            r#"[[ "$CI_CHANGE_INCLUDE_CODE" == "1" ]]"#.to_string(),
-        ));
+        let definition = gated_definition(Some(r#"files_changed() > 0"#.to_string()));
         let run = gated_run(&pool, repo_id, pipeline_id, &definition).await;
         let event = PipelineTriggerEvent::new(
             pipeline_id,
@@ -7134,7 +7519,7 @@ jobs:
             "success": true,
             "exit_code": 0,
             "step_results": [
-                {"exit_code": 0, "stdout": "CI_CHANGE_INCLUDE_CODE=1\n", "stderr": ""}
+                {"exit_code": 0, "stdout": "CI_CHANGE_INCLUDE_CODE=1\nCI_CHANGE_FILE_COUNT=1\n", "stderr": ""}
             ],
             "artifacts": []
         })
@@ -7175,6 +7560,246 @@ jobs:
         assert_eq!(queued, vec![planned["clippy"]]);
     }
 
+    /// The fence path is the recovery for a completion the engine never
+    /// saw. It has to converge from the durable receipt — the runner's own
+    /// report — and not from the fence's generic attribution: a receipt
+    /// that carries the classification is the only source the `skip_if`
+    /// expressions are evaluated against, and a receipt that carries the
+    /// exit code is the only source a failure's own numbers come from.
+    #[tokio::test]
+    async fn test_fence_reconciliation_converges_from_the_runner_receipt() {
+        let (pool, repo_id) = test_pool_with_repository("/tmp/gated-repo".to_string()).await;
+        let pipeline_id = gitforge_common::PipelineId::new();
+        let definition = gated_definition(Some(r#"files_changed() > 0"#.to_string()));
+        let run = gated_run(&pool, repo_id, pipeline_id, &definition).await;
+        let event = PipelineTriggerEvent::new(
+            pipeline_id,
+            repo_id,
+            "abc123".to_string(),
+            TriggerType::Push,
+        );
+        let engine = CiEngine::new(event, definition.clone()).await.unwrap();
+        let planned: HashMap<String, gitforge_common::JobId> = engine
+            .planned_jobs()
+            .into_iter()
+            .map(|(id, name)| (name, id))
+            .collect();
+        persist_planned_jobs(&pool, &engine, run.id, None)
+            .await
+            .unwrap();
+
+        // The runner reported success and published the classification. The
+        // durable row is written before the completion event is published,
+        // so the row runs ahead of the mirror.
+        let receipt = serde_json::json!({
+            "job_id": planned["detect-changes"].to_string(),
+            "success": true,
+            "exit_code": 0,
+            "step_results": [
+                {"exit_code": 0, "stdout": "CI_CHANGE_INCLUDE_CODE=1\nCI_CHANGE_FILE_COUNT=1\n", "stderr": ""}
+            ],
+            "artifacts": []
+        })
+        .to_string();
+        gitforge_db::queries::JobQueries::complete(
+            &pool,
+            planned["detect-changes"],
+            "succeeded",
+            &receipt,
+        )
+        .await
+        .unwrap();
+
+        // The mirror is at `Running`: the shape a control-plane restart
+        // leaves behind.
+        let started = chrono::Utc::now() - chrono::Duration::seconds(45);
+        let rows = vec![
+            (
+                planned["detect-changes"],
+                "detect-changes".to_string(),
+                gitforge_common::JobStatus::Running,
+                Some(started),
+            ),
+            (
+                planned["clippy"],
+                "clippy".to_string(),
+                gitforge_common::JobStatus::Pending,
+                None,
+            ),
+        ];
+        let rebuilt = CiEngine::rebuild(run.id, pipeline_id, repo_id, definition, &rows)
+            .await
+            .unwrap();
+        let registry: Arc<tokio::sync::RwLock<PipelineRegistry>> =
+            Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+        registry.write().await.insert(run.id, Arc::new(rebuilt));
+        let run_workspaces: Arc<
+            std::sync::Mutex<HashMap<gitforge_common::PipelineRunId, Option<String>>>,
+        > = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let scheduler = Arc::new(Scheduler::with_db(pool.clone()));
+
+        let reconciled =
+            reconcile_fenced_engines(&registry, &Some(pool.clone()), &scheduler, &run_workspaces)
+                .await;
+        assert_eq!(reconciled, 1);
+
+        let engine = registry.read().await.get(&run.id).cloned().expect("engine");
+        let state = engine.state().await;
+        assert_eq!(
+            state.jobs[&planned["detect-changes"]].status(),
+            gitforge_common::JobStatus::Succeeded
+        );
+        assert_eq!(
+            state
+                .pipeline_env
+                .get("CI_CHANGE_INCLUDE_CODE")
+                .map(String::as_str),
+            Some("1"),
+            "the receipt's classification reaches the expression environment"
+        );
+
+        // The gated tail is released and durably dispatchable.
+        let row = gitforge_db::queries::JobQueries::get(&pool, planned["clippy"])
+            .await
+            .unwrap()
+            .expect("planned row for the gated job");
+        assert_eq!(row.status, "queued", "the gated job is released");
+    }
+
+    /// The failure attribution has to come from the receipt too: a job the
+    /// runner failed with exit code 137 was not "lost while running", and
+    /// the mirror's verdict has to agree with the durable row.
+    /// A failed job's mirror has to carry the runner's own attribution.
+    ///
+    /// The completion report is the runner's account of the failure and it
+    /// is durable before the event is published. Replacing its exit code
+    /// with a generic -1 hides a job the runner killed with 137 from a job
+    /// that exited 1, and leaves the mirror disagreeing with the row the
+    /// API reads.
+    #[tokio::test]
+    async fn test_a_completed_job_fails_with_the_runners_own_attribution() {
+        let (pool, repo_id) = test_pool_with_repository("/tmp/gated-repo".to_string()).await;
+        let pipeline_id = gitforge_common::PipelineId::new();
+        let definition = gated_definition(None);
+        let run = gated_run(&pool, repo_id, pipeline_id, &definition).await;
+        let event = PipelineTriggerEvent::new(
+            pipeline_id,
+            repo_id,
+            "abc123".to_string(),
+            TriggerType::Push,
+        );
+        let engine = CiEngine::new(event, definition.clone()).await.unwrap();
+        let planned: HashMap<String, gitforge_common::JobId> = engine
+            .planned_jobs()
+            .into_iter()
+            .map(|(id, name)| (name, id))
+            .collect();
+        persist_planned_jobs(&pool, &engine, run.id, None)
+            .await
+            .unwrap();
+
+        let job_id = planned["detect-changes"];
+        let receipt = serde_json::json!({
+            "job_id": job_id.to_string(),
+            "success": false,
+            "exit_code": 137,
+            "error": "job failed",
+            "step_results": [],
+            "artifacts": []
+        })
+        .to_string();
+        gitforge_db::queries::JobQueries::complete(&pool, job_id, "failed", &receipt)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            receipt_verdict_for_job(Some(&pool), job_id).await,
+            Some((137, "job failed".to_string())),
+            "the runner's own exit code and error are the attribution"
+        );
+
+        // A row that carries no receipt has nothing to attribute the
+        // failure to.
+        assert_eq!(
+            receipt_verdict_for_job(Some(&pool), planned["clippy"]).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fence_reconciliation_keeps_the_runner_failure_attribution() {
+        let (pool, repo_id) = test_pool_with_repository("/tmp/gated-repo".to_string()).await;
+        let pipeline_id = gitforge_common::PipelineId::new();
+        let definition = gated_definition(None);
+        let run = gated_run(&pool, repo_id, pipeline_id, &definition).await;
+        let event = PipelineTriggerEvent::new(
+            pipeline_id,
+            repo_id,
+            "abc123".to_string(),
+            TriggerType::Push,
+        );
+        let engine = CiEngine::new(event, definition.clone()).await.unwrap();
+        let planned: HashMap<String, gitforge_common::JobId> = engine
+            .planned_jobs()
+            .into_iter()
+            .map(|(id, name)| (name, id))
+            .collect();
+        persist_planned_jobs(&pool, &engine, run.id, None)
+            .await
+            .unwrap();
+
+        let receipt = serde_json::json!({
+            "job_id": planned["detect-changes"].to_string(),
+            "success": false,
+            "exit_code": 137,
+            "error": "job failed",
+            "step_results": [],
+            "artifacts": []
+        })
+        .to_string();
+        gitforge_db::queries::JobQueries::complete(
+            &pool,
+            planned["detect-changes"],
+            "failed",
+            &receipt,
+        )
+        .await
+        .unwrap();
+
+        let rows = vec![(
+            planned["detect-changes"],
+            "detect-changes".to_string(),
+            gitforge_common::JobStatus::Running,
+            None,
+        )];
+        let rebuilt = CiEngine::rebuild(run.id, pipeline_id, repo_id, definition, &rows)
+            .await
+            .unwrap();
+        let registry: Arc<tokio::sync::RwLock<PipelineRegistry>> =
+            Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+        registry.write().await.insert(run.id, Arc::new(rebuilt));
+        let run_workspaces: Arc<
+            std::sync::Mutex<HashMap<gitforge_common::PipelineRunId, Option<String>>>,
+        > = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let scheduler = Arc::new(Scheduler::with_db(pool.clone()));
+
+        let reconciled =
+            reconcile_fenced_engines(&registry, &Some(pool.clone()), &scheduler, &run_workspaces)
+                .await;
+        assert_eq!(reconciled, 1);
+
+        let engine = registry.read().await.get(&run.id).cloned().expect("engine");
+        let state = engine.state().await;
+        let job = &state.jobs[&planned["detect-changes"]];
+        assert_eq!(job.status(), gitforge_common::JobStatus::Failed);
+        assert_eq!(job.exit_code(), Some(137), "the runner's exit code is kept");
+        assert_eq!(
+            job.error_message(),
+            Some("job failed"),
+            "the runner's own error is kept"
+        );
+    }
+
     /// A skipped job never reaches a runner, so nothing else moves its
     /// planned row off `pending`: without a durable skip row the run never
     /// settles and the release gate never sees the row it requires.
@@ -7182,9 +7807,7 @@ jobs:
     async fn test_skipped_jobs_get_a_durable_row() {
         let (pool, repo_id) = test_pool_with_repository("/tmp/gated-repo".to_string()).await;
         let pipeline_id = gitforge_common::PipelineId::new();
-        let definition = gated_definition(Some(
-            r#"[[ "$CI_CHANGE_INCLUDE_CODE" == "1" ]]"#.to_string(),
-        ));
+        let definition = gated_definition(Some(r#"files_changed() > 0"#.to_string()));
         let run = gated_run(&pool, repo_id, pipeline_id, &definition).await;
         let event = PipelineTriggerEvent::new(
             pipeline_id,
@@ -7226,6 +7849,91 @@ jobs:
             .expect("skipped job row");
         assert_eq!(row.status, "skipped");
         assert!(row.finished_at.is_some());
+    }
+
+    /// The clone attempts prefer a hardlinked clone and always end with a
+    /// copying clone, so a filesystem that cannot hardlink still seeds.
+    #[test]
+    fn mirror_clone_attempts_prefer_hardlinks_and_always_copy_last() {
+        assert_eq!(
+            mirror_clone_attempts(true),
+            vec![
+                vec!["clone", "--mirror"],
+                vec!["clone", "--mirror", "--no-hardlinks"]
+            ]
+        );
+        assert_eq!(
+            mirror_clone_attempts(false),
+            vec![vec!["clone", "--mirror", "--no-hardlinks"]]
+        );
+    }
+
+    /// A directory that cannot be written to cannot back a hardlink.
+    #[test]
+    fn hardlinks_supported_is_false_for_an_unusable_directory() {
+        assert!(!hardlinks_supported(std::path::Path::new(
+            "/nonexistent-gitforge-hardlink-probe"
+        )));
+    }
+
+    /// A mirror clone seeds a bare repository and leaves a usable mirror
+    /// behind on a workspace whose filesystem may not support hardlinks.
+    #[tokio::test]
+    async fn mirror_clone_seeds_a_mirror_from_a_bare_repository() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/gitforge-ci-mirror-clone-tests")
+            .join(gitforge_common::PipelineRunId::new().to_string());
+        let source = root.join("bare.git");
+        tokio::fs::create_dir_all(&source).await.unwrap();
+
+        let git = |args: &[&str], cwd: &std::path::Path| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .expect("git")
+        };
+
+        let out = git(&["init", "--bare", "--initial-branch=main"], &source);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let work = root.join("work");
+        tokio::fs::create_dir_all(&work).await.unwrap();
+        let out = git(&["init", "-b", "main"], &work);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        tokio::fs::write(work.join("a.txt"), "one").await.unwrap();
+        assert!(git(&["add", "."], &work).status.success());
+        assert!(git(&["commit", "-m", "one"], &work).status.success());
+        assert!(git(
+            &["remote", "add", "origin", source.to_string_lossy().as_ref()],
+            &work
+        )
+        .status
+        .success());
+        assert!(git(&["push", "origin", "main"], &work).status.success());
+
+        let target = root.join("mirror.git");
+        mirror_clone(&source, &target, "test mirror clone")
+            .await
+            .unwrap();
+        let out = git(&["rev-parse", "refs/heads/main"], &target);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     /// The object-cache lifecycle: a missing cache is seeded by a mirror
@@ -7319,6 +8027,35 @@ jobs:
         assert!(
             corrupt.is_err(),
             "a corrupt cache must not refresh successfully"
+        );
+
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+
+    /// A source that is not a repository fails the clone loudly, and no
+    /// half-seeded cache is left behind for the next attempt to trust.
+    #[tokio::test]
+    async fn mirror_clone_fails_when_the_source_is_not_a_repository() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/gitforge-ci-mirror-clone-tests")
+            .join(gitforge_common::PipelineRunId::new().to_string());
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let source = root.join("not-a-repo");
+        tokio::fs::create_dir_all(&source).await.unwrap();
+        tokio::fs::write(source.join("a.txt"), "one").await.unwrap();
+
+        let target = root.join("mirror.git");
+        let error = mirror_clone(&source, &target, "cache seed clone")
+            .await
+            .expect_err("cloning a non-repository must fail");
+        let message = error.to_string();
+        assert!(
+            message.contains("cache seed clone"),
+            "the failure names the step: {message}"
+        );
+        assert!(
+            !target.exists(),
+            "a failed clone leaves no cache directory behind"
         );
 
         tokio::fs::remove_dir_all(&root).await.unwrap();

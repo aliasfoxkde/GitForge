@@ -36,6 +36,7 @@ fn make_pipeline(jobs: Vec<(&str, Vec<&str>)>) -> PipelineDefinition {
             cache: None,
             lane: Default::default(),
             fault: None,
+            runs_on: Vec::new(),
         })
         .collect();
 
@@ -217,6 +218,7 @@ async fn test_workspace_escape_attempt() {
         cache: None,
         lane: Default::default(),
         fault: None,
+        runs_on: Vec::new(),
     }];
 
     let pipeline = PipelineDefinition {

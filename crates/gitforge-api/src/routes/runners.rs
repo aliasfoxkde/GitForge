@@ -1,11 +1,12 @@
 //! Runner API routes
 
+use super::runner_pause::{set_runner_paused_pause, set_runner_paused_resume};
 use crate::middleware::AuthenticatedUser;
 use axum::{
     extract::{Extension, Path},
     http::{header::AUTHORIZATION, HeaderMap, StatusCode},
     response::IntoResponse,
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use gitforge_common::RunnerId;
@@ -58,6 +59,8 @@ pub struct RunnerResponse {
     pub status: String,
     pub capacity: i32,
     pub storage_domain: String,
+    pub paused: bool,
+    pub pause_generation: i64,
     pub last_heartbeat: Option<String>,
 }
 
@@ -77,6 +80,8 @@ impl From<gitforge_db::models::Runner> for RunnerResponse {
             status,
             capacity: runner.capacity,
             storage_domain: runner.storage_domain,
+            paused: runner.paused,
+            pause_generation: runner.pause_generation,
             last_heartbeat: runner.last_heartbeat.map(|dt| dt.to_rfc3339()),
         }
     }
@@ -87,6 +92,8 @@ pub fn runner_routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
     Router::new()
         .route("/runners", get(list_runners))
         .route("/runners/{id}", get(get_runner).delete(retire_runner))
+        .route("/runners/{id}/pause", post(set_runner_paused_pause))
+        .route("/runners/{id}/resume", post(set_runner_paused_resume))
 }
 
 /// Runner registration is a bootstrap endpoint used before a runner has a
@@ -196,6 +203,23 @@ async fn register_runner(
     let runner_type = payload["type"].as_str().unwrap_or("docker").to_string();
     let capacity = payload["capacity"].as_i64().unwrap_or(1) as i32;
 
+    let has_capability = payload["capabilities"]
+        .as_array()
+        .is_some_and(|capabilities| {
+            capabilities.iter().any(|capability| {
+                capability.as_str() == Some(gitforge_common::HOST_STORAGE_LEASE_CAPABILITY)
+            })
+        });
+    if !has_capability {
+        return (
+            StatusCode::UPGRADE_REQUIRED,
+            Json(serde_json::json!({
+                "error": "runner_capability_required",
+                "capability": gitforge_common::HOST_STORAGE_LEASE_CAPABILITY,
+            })),
+        )
+            .into_response();
+    }
     let storage_domain = payload["storage_domain"]
         .as_str()
         .unwrap_or("default")
@@ -209,6 +233,12 @@ async fn register_runner(
 
     let mut runner = gitforge_db::models::Runner::new(name, rt, capacity);
     runner.storage_domain = storage_domain;
+    runner.labels = payload["labels"].as_array().map_or_default(|items| {
+        items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect()
+    });
 
     // Registration keys on the runner's stable name: a restart adopts the
     // existing row (200 with the adopted id) instead of minting a duplicate
@@ -396,6 +426,8 @@ mod tests {
             status: "online".to_string(),
             capacity: 4,
             storage_domain: "shared-nas".to_string(),
+            paused: true,
+            pause_generation: 2,
             last_heartbeat: Some("2026-01-01T00:00:00Z".to_string()),
         })
         .unwrap();
@@ -408,6 +440,8 @@ mod tests {
                 "status": "online",
                 "capacity": 4,
                 "storage_domain": "shared-nas",
+                "paused": true,
+                "pause_generation": 2,
                 "last_heartbeat": "2026-01-01T00:00:00Z"
             })
         );

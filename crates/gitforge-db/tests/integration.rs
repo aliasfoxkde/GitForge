@@ -95,6 +95,47 @@ async fn test_database_runner_operations() {
 }
 
 #[tokio::test]
+async fn test_runner_heartbeat_restores_an_offline_runner_to_online() {
+    let pool = Pool::memory().await.unwrap();
+    pool.migrate().await.unwrap();
+
+    let runner = Runner::new("heartbeat-runner".to_string(), RunnerType::Docker, 1);
+    RunnerQueries::create(&pool, &runner).await.unwrap();
+
+    // The stale sweep marks a runner whose heartbeat went quiet as offline.
+    RunnerQueries::update_status(&pool, runner.id, "offline")
+        .await
+        .unwrap();
+
+    // A heartbeat is proof of life. The durable status has to come back
+    // with it: placement reads the stored status, so a runner left offline
+    // is never offered work again, however loudly it keeps heartbeating.
+    RunnerQueries::heartbeat(&pool, runner.id).await.unwrap();
+
+    let found = RunnerQueries::get(&pool, runner.id).await.unwrap().unwrap();
+    assert_eq!(found.status, "online");
+}
+
+#[tokio::test]
+async fn test_runner_heartbeat_leaves_a_retired_runner_retired() {
+    let pool = Pool::memory().await.unwrap();
+    pool.migrate().await.unwrap();
+
+    let runner = Runner::new("retired-runner".to_string(), RunnerType::Docker, 1);
+    RunnerQueries::create(&pool, &runner).await.unwrap();
+
+    RunnerQueries::update_status(&pool, runner.id, "retired")
+        .await
+        .unwrap();
+    RunnerQueries::heartbeat(&pool, runner.id).await.unwrap();
+
+    // Only the stale sweep's `offline` is restored; a retired runner stays
+    // retired.
+    let found = RunnerQueries::get(&pool, runner.id).await.unwrap().unwrap();
+    assert_eq!(found.status, "retired");
+}
+
+#[tokio::test]
 async fn test_database_pipeline_with_dependencies() {
     let pool = Pool::memory().await.unwrap();
     pool.migrate().await.unwrap();
@@ -447,6 +488,137 @@ async fn test_database_durable_job_lease_fences_replay() {
         .unwrap()
         .unwrap();
     assert_eq!(publication.payload, "{\"status\":\"success\"}");
+}
+
+#[tokio::test]
+async fn test_database_batch_log_append_is_atomic_and_fenced() {
+    let pool = Pool::memory().await.unwrap();
+    pool.migrate().await.unwrap();
+
+    let user = User::new(
+        "owner".to_string(),
+        "owner@example.com".to_string(),
+        "hash".to_string(),
+    );
+    UserQueries::create(&pool, &user).await.unwrap();
+    let repo = Repository::new(
+        "batch-log-repo".to_string(),
+        user.id,
+        "/git/batch-log-repo".to_string(),
+    );
+    RepoQueries::create(&pool, &repo).await.unwrap();
+    let pipeline = Pipeline {
+        id: PipelineId::new(),
+        repo_id: repo.id,
+        name: "batch-ci".to_string(),
+        trigger_type: "manual".to_string(),
+        config: serde_json::json!({}),
+        created_at: chrono::Utc::now(),
+        active: true,
+    };
+    PipelineQueries::create(&pool, &pipeline).await.unwrap();
+    let run = PipelineRun::new(
+        pipeline.id,
+        repo.id,
+        "owner".to_string(),
+        "batch-commit".to_string(),
+    );
+    PipelineRunQueries::create(&pool, &run).await.unwrap();
+    let job = Job::new(run.id, "batch-job".to_string());
+    JobQueries::create(&pool, &job).await.unwrap();
+    let runner = Runner::new("batch-runner".to_string(), RunnerType::Docker, 1);
+    RunnerQueries::create(&pool, &runner).await.unwrap();
+    assert!(
+        JobQueries::assign_with_lease(&pool, job.id, runner.id, "lease-a")
+            .await
+            .unwrap()
+    );
+    assert!(
+        JobQueries::start_with_lease(&pool, job.id, runner.id, "lease-a")
+            .await
+            .unwrap()
+    );
+
+    // A fenced batch append is a no-op: nothing lands.
+    assert_eq!(
+        JobQueries::append_log_chunks_with_lease(
+            &pool,
+            job.id,
+            runner.id,
+            "lease-b",
+            &["stale-1", "stale-2"],
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    assert!(JobQueries::list_logs(&pool, job.id)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // The full batch commits atomically, in sequence order.
+    let base = JobQueries::append_log_chunks_with_lease(
+        &pool,
+        job.id,
+        runner.id,
+        "lease-a",
+        &["chunk-1", "chunk-2", "chunk-3"],
+    )
+    .await
+    .unwrap()
+    .expect("batch append accepted");
+    assert_eq!(base, 0);
+    let logs = JobQueries::list_logs(&pool, job.id).await.unwrap();
+    assert_eq!(
+        logs.iter()
+            .map(|entry| entry.chunk.as_str())
+            .collect::<Vec<_>>(),
+        vec!["chunk-1", "chunk-2", "chunk-3"]
+    );
+    assert_eq!(
+        logs.iter().map(|entry| entry.sequence).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+
+    // An empty batch is a cheap no-op.
+    assert_eq!(
+        JobQueries::append_log_chunks_with_lease(&pool, job.id, runner.id, "lease-a", &[])
+            .await
+            .unwrap(),
+        None
+    );
+
+    // An oversized batch is rejected as a whole — nothing of it lands.
+    let huge = "x".repeat(64 * 1024 + 1);
+    assert!(JobQueries::append_log_chunks_with_lease(
+        &pool,
+        job.id,
+        runner.id,
+        "lease-a",
+        &["fine", huge.as_str()],
+    )
+    .await
+    .is_err());
+    let logs = JobQueries::list_logs(&pool, job.id).await.unwrap();
+    assert_eq!(logs.len(), 3, "rejected batch must not land");
+
+    // A batch whose cumulative size exceeds the durable cap is rejected
+    // atomically. Per-chunk limits stay under 64KB; the cumulative volume
+    // overruns MAX_JOB_LOG_BYTES (16MB) by ~1MB.
+    let chunks: Vec<String> = (0..260).map(|_| "y".repeat(64 * 1024)).collect();
+    let chunks_ref: Vec<&str> = chunks.iter().map(String::as_str).collect();
+    assert!(JobQueries::append_log_chunks_with_lease(
+        &pool,
+        job.id,
+        runner.id,
+        "lease-a",
+        &chunks_ref,
+    )
+    .await
+    .is_err());
+    let logs = JobQueries::list_logs(&pool, job.id).await.unwrap();
+    assert_eq!(logs.len(), 3);
 }
 
 #[tokio::test]
@@ -1459,37 +1631,47 @@ async fn test_commit_fault_injection_never_acks_an_uncommitted_append() {
         .unwrap();
 
     // Inject the fault on the pool's writer connection: every COMMIT aborts.
-    // The append path pulls its connection from the pool, so arming the
-    // hook on a freshly acquired-and-dropped connection poisons the pool's
-    // stored connection for the append below.
-    // A `Pool::memory()` can hold more than one underlying SQLite database
-    // (one per pooled connection, since `:memory:` is per-handle), so the
-    // fault must be armed on EVERY connection the pool owns — otherwise the
-    // append may land on an unarmed handle and the test passes by luck.
-    let mut armed = 0usize;
-    loop {
+    // The append path pulls its connection from the pool, so the hook has to
+    // be armed on the handle that handle actually uses.
+    //
+    // Arming one connection at a time is not enough: an acquire that is
+    // released immediately returns the SAME idle handle on the next
+    // acquire, so a sequential arming loop re-arms one handle and reports
+    // success while the pool's other handles stay unarmed. The append can
+    // then land on an unarmed handle, the COMMIT succeeds, and the test
+    // fails as vacuous (observed 2026-12-10 in CI).
+    //
+    // The fix is to hold every connection the pool owns at once: the pool
+    // opens additional handles on demand up to its configured maximum, so
+    // holding them forces the pool to grow to that maximum and every handle
+    // is armed before the append runs.
+    let max_pooled_connections = pool.pool().options().get_max_connections();
+    let mut armed_connections = Vec::new();
+    for _ in 0..max_pooled_connections {
         match pool.pool().acquire().await {
-            Ok(mut raw) => {
-                if let Ok(mut locked) = raw.lock_handle().await {
-                    locked.set_commit_hook(move || {
-                        FAULT_ARMED.fetch_add(1, Ordering::SeqCst);
-                        // sqlx's contract: `false` turns the COMMIT into a ROLLBACK.
-                        false
-                    });
-                    armed += 1;
-                }
-                // Drop `raw` back into the pool; the hook persists on the
-                // handle (only Drop of the whole connection clears it).
-            }
+            Ok(raw) => armed_connections.push(raw),
             Err(_) => break,
         }
-        // Pool connections are finite; an upper bound comfortably above the
-        // pool's configured max (5) stops the loop before it can block.
-        if armed >= 8 {
-            break;
+    }
+    assert!(
+        !armed_connections.is_empty(),
+        "no pooled connection could be armed"
+    );
+    let mut armed = 0usize;
+    for raw in &mut armed_connections {
+        if let Ok(mut locked) = raw.lock_handle().await {
+            locked.set_commit_hook(move || {
+                FAULT_ARMED.fetch_add(1, Ordering::SeqCst);
+                // sqlx's contract: `false` turns the COMMIT into a ROLLBACK.
+                false
+            });
+            armed += 1;
         }
     }
     assert!(armed > 0, "no pooled connection could be armed");
+    // Release the armed handles back into the pool with their hooks intact,
+    // so the append below draws a poisoned connection.
+    drop(armed_connections);
 
     // The append must surface the aborted COMMIT as an error. The retry
     // wrapper treats "failed to commit" as non-retryable by design: an
@@ -1516,4 +1698,167 @@ async fn test_commit_fault_injection_never_acks_an_uncommitted_append() {
         logs.is_empty(),
         "a commit-aborted append must leave no durable rows, found {logs:?}"
     );
+}
+
+#[tokio::test]
+async fn test_requeue_after_infrastructure_failure_returns_the_row_to_the_queue() {
+    let pool = Pool::memory().await.unwrap();
+    pool.migrate().await.unwrap();
+
+    let user = User::new(
+        "infra-owner".to_string(),
+        "infra-owner@example.com".to_string(),
+        "hash".to_string(),
+    );
+    UserQueries::create(&pool, &user).await.unwrap();
+
+    let repo = Repository::new(
+        "infra-repo".to_string(),
+        user.id,
+        "/git/infra-repo".to_string(),
+    );
+    RepoQueries::create(&pool, &repo).await.unwrap();
+
+    let pipeline = Pipeline {
+        id: PipelineId::new(),
+        repo_id: repo.id,
+        name: "Infra".to_string(),
+        trigger_type: "push".to_string(),
+        config: serde_json::json!({}),
+        created_at: chrono::Utc::now(),
+        active: true,
+    };
+    PipelineQueries::create(&pool, &pipeline).await.unwrap();
+
+    let run = PipelineRun::new(
+        pipeline.id,
+        repo.id,
+        "alice".to_string(),
+        "abc123".to_string(),
+    );
+    PipelineRunQueries::create(&pool, &run).await.unwrap();
+
+    let job = Job::new(run.id, "build".to_string());
+    JobQueries::create(&pool, &job).await.unwrap();
+
+    let runner = Runner::new("infra-runner".to_string(), RunnerType::Docker, 1);
+    RunnerQueries::create(&pool, &runner).await.unwrap();
+
+    JobQueries::update_status(&pool, job.id, "running")
+        .await
+        .unwrap();
+    JobQueries::assign(&pool, job.id, runner.id).await.unwrap();
+
+    // The attempt ended in an infrastructure failure under this runner: the
+    // row goes back to the queue so the scheduler can place the retry on a
+    // different runner.
+    let requeued = JobQueries::requeue_after_infrastructure_failure(&pool, job.id, runner.id)
+        .await
+        .unwrap();
+    assert!(requeued, "the owning runner's row is requeued");
+
+    let found = JobQueries::get(&pool, job.id).await.unwrap().unwrap();
+    assert_eq!(found.status, "queued");
+    assert!(found.runner_id.is_none(), "the failed runner is released");
+}
+
+#[tokio::test]
+async fn test_requeue_after_infrastructure_failure_ignores_a_row_owned_by_another_runner() {
+    let pool = Pool::memory().await.unwrap();
+    pool.migrate().await.unwrap();
+
+    let user = User::new(
+        "infra-owner-2".to_string(),
+        "infra-owner-2@example.com".to_string(),
+        "hash".to_string(),
+    );
+    UserQueries::create(&pool, &user).await.unwrap();
+
+    let repo = Repository::new(
+        "infra-repo-2".to_string(),
+        user.id,
+        "/git/infra-repo-2".to_string(),
+    );
+    RepoQueries::create(&pool, &repo).await.unwrap();
+
+    let pipeline = Pipeline {
+        id: PipelineId::new(),
+        repo_id: repo.id,
+        name: "Infra".to_string(),
+        trigger_type: "push".to_string(),
+        config: serde_json::json!({}),
+        created_at: chrono::Utc::now(),
+        active: true,
+    };
+    PipelineQueries::create(&pool, &pipeline).await.unwrap();
+
+    let run = PipelineRun::new(
+        pipeline.id,
+        repo.id,
+        "alice".to_string(),
+        "abc123".to_string(),
+    );
+    PipelineRunQueries::create(&pool, &run).await.unwrap();
+
+    let job = Job::new(run.id, "build".to_string());
+    JobQueries::create(&pool, &job).await.unwrap();
+
+    let owner = Runner::new("owner-runner".to_string(), RunnerType::Docker, 1);
+    RunnerQueries::create(&pool, &owner).await.unwrap();
+    let other = Runner::new("other-runner".to_string(), RunnerType::Docker, 1);
+    RunnerQueries::create(&pool, &other).await.unwrap();
+
+    JobQueries::update_status(&pool, job.id, "running")
+        .await
+        .unwrap();
+    JobQueries::assign(&pool, job.id, owner.id).await.unwrap();
+
+    let before = JobQueries::get(&pool, job.id).await.unwrap().unwrap();
+
+    // A runner that does not own the attempt must not be able to release
+    // the row: the lease proves who held it.
+    let requeued = JobQueries::requeue_after_infrastructure_failure(&pool, job.id, other.id)
+        .await
+        .unwrap();
+    assert!(!requeued, "a foreign runner cannot requeue the row");
+
+    let found = JobQueries::get(&pool, job.id).await.unwrap().unwrap();
+    assert_eq!(found.status, before.status, "the row is left untouched");
+    assert_eq!(found.runner_id, Some(owner.id));
+}
+
+/// The acquire bound is the caller's to choose.
+///
+/// The default 10 s bound is a deliberate fail-fast guard for the
+/// scheduler's hot loops, and a caller that must not wait that long needs
+/// a stricter one; a caller that legitimately waits longer needs a looser
+/// one. This pins both directions so the bound cannot silently become a
+/// fixed constant again.
+#[tokio::test]
+async fn test_pool_acquire_timeout_is_configurable() {
+    let url = std::env::temp_dir()
+        .join(format!(
+            "gitforge-db-acquire-timeout-{}.db",
+            uuid::Uuid::new_v4()
+        ))
+        .display()
+        .to_string();
+
+    let generous = Pool::new_with_acquire_timeout(&url, std::time::Duration::from_secs(30))
+        .await
+        .expect("a generous acquire bound must open the pool");
+    let one: i64 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(generous.pool())
+        .await
+        .expect("the pool must serve a query");
+
+    assert_eq!(one, 1);
+
+    let strict = Pool::new_with_acquire_timeout(&url, std::time::Duration::from_nanos(1)).await;
+    assert!(
+        strict.is_err(),
+        "a one-nanosecond acquire bound must fail fast instead of handing out a connection"
+    );
+
+    let _ = std::fs::remove_file(&url);
 }

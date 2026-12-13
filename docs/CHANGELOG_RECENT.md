@@ -523,7 +523,7 @@ tag-only; v0.6.3–v0.6.5 bundles were never GitHub-released).
   `redundant_closure_for_method_calls`, `ignored_unit_patterns`)
   promoted to `deny` in `[workspace.lints.clippy]`; all nineteen
   workspace members opt in
-- Master plan (`docs/planning/MASTER_PLAN_2026-09-20.md`): phased
+- Master plan (`docs/MASTER_PLAN_2026-09-20.md`): phased
   roadmap with a findings ledger built from a live instance
   validation, plus the deployment procedure captured from the running
   stack
@@ -539,7 +539,7 @@ tag-only; v0.6.3–v0.6.5 bundles were never GitHub-released).
 - `docs/CONTRIBUTING.md` rewritten for the Rust workspace; API.md,
   RUNBOOK, ARCHITECTURE, and DEPLOYMENT corrected against the real
   code; superseded planning docs carry banners
-- Code-smell audit recorded in `docs/audits/CODE_SMELLS_2026-09-20.md`
+- Code-smell audit recorded in `docs/CODE_SMELLS_2026-09-20.md`
   (130 non-test unwrap sites surveyed with verdicts; 548 pedantic
   findings inventoried with a campaign plan)
 
