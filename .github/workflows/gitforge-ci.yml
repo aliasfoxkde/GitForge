@@ -35,9 +35,26 @@ permissions:
 # This prevents build storms and zombie processes by using GitForge's build queue.
 
 jobs:
-  # Enqueue build job to GitForge queue instead of running directly
-  enqueue-build:
-    name: Enqueue Build to GitForge
+  # Publish the commit to GitForge and let the platform pipeline validate it.
+  #
+  # The contract (2026-12-13): the mirror does not compile or test Rust
+  # itself any more (see rust-ci.yml — those jobs duplicated the platform
+  # pipeline and starved the host build lease). The authoritative gates live
+  # in the GitForge pipeline (.gitforge.yml: clippy --all-targets, the
+  # workspace test suite, the serialized suite, the line-coverage gate, the
+  # docker integration tests and the fuzz smoke). For those gates to see the
+  # code a pull request proposes, the commit has to exist in the GitForge
+  # repository first — previously that was an out-of-band manual push, so
+  # the pipeline could be triggered for a ref that did not contain the
+  # commit (the "388/merge" failure of run f09d3633).
+  #
+  # This job therefore publishes the head commit under a mirror-namespaced
+  # ref. The platform's own push trigger creates the run for that ref, and
+  # the poll job below binds to it by commit hash. Publishing under
+  # `mirror/...` cannot clobber the authoritative branches (main and the
+  # release line) that live in the same repository.
+  publish-build:
+    name: Publish Build to GitForge
     # Fork PRs never reach the private GitForge instance: secrets are
     # unavailable and their head commits are not on the mirror. The
     # required-check gap this would leave is acceptable — the live
@@ -45,9 +62,10 @@ jobs:
     if: vars.GITFORGE_ENABLED == 'true' && !github.event.pull_request.head.repo.fork
     runs-on: ${{ !github.event.pull_request.head.repo.fork && fromJSON('["self-hosted", "linux", "x64", "gitforge-github"]') || 'ubuntu-latest' }}
     outputs:
-      run_id: ${{ steps.enqueue.outputs.run_id }}
-      commit: ${{ steps.enqueue.outputs.commit }}
-      build_status: ${{ steps.enqueue.outputs.status }}
+      run_id: ${{ steps.publish.outputs.run_id }}
+      commit: ${{ steps.publish.outputs.commit }}
+      build_status: ${{ steps.publish.outputs.status }}
+      target_ref: ${{ steps.publish.outputs.target_ref }}
     steps:
       - name: Validate GitForge configuration
         run: |
@@ -57,6 +75,9 @@ jobs:
           : "${GITFORGE_REPO_ID:?GITFORGE_REPO_ID is required (GitForge UUID, not GitHub repository_id)}"
           : "${GITFORGE_API_TOKEN:?GITFORGE_API_TOKEN is required}"
           : "${GITFORGE_CI_TRIGGER_TOKEN:?GITFORGE_CI_TRIGGER_TOKEN is required (scheduler trigger credential)}"
+          : "${GITFORGE_GIT_URL:?GITFORGE_GIT_URL is required (the GitForge repository that holds the code)}"
+          : "${GITFORGE_GIT_USERNAME:?GITFORGE_GIT_USERNAME is required}"
+          : "${GITFORGE_GIT_TOKEN:?GITFORGE_GIT_TOKEN is required}"
           [[ "$GITFORGE_REPO_ID" =~ ^[0-9a-fA-F-]{36}$ ]] || {
             echo "GITFORGE_REPO_ID must be a UUID" >&2
             exit 1
@@ -69,8 +90,8 @@ jobs:
             echo "GITFORGE_POLL_INTERVAL_SECONDS must be a positive integer" >&2
             exit 1
           }
-      - name: Enqueue build job
-        id: enqueue
+      - name: Publish the commit to GitForge
+        id: publish
         env:
           # Pass the untrusted event fields through the environment instead of
           # interpolating them into the script body: actionlint rejects direct
@@ -79,88 +100,55 @@ jobs:
           EVENT_REF: ${{ github.ref }}
           PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GITFORGE_GIT_URL: ${{ vars.GITFORGE_GIT_URL }}
+          GITFORGE_GIT_USERNAME: ${{ secrets.GITFORGE_GIT_USERNAME }}
+          GITFORGE_GIT_TOKEN: ${{ secrets.GITFORGE_GIT_TOKEN }}
         run: |
           set -euo pipefail
-          # Trigger the GitForge CI service. The service returns the durable
-          # pipeline-run ID; polling the API by pipeline ID was a protocol
-          # mismatch and could never observe the created run.
-          #
-          # github.sha on pull_request events is the synthetic merge commit,
-          # which exists only on GitHub — the 202 instance cannot check out
-          # an object its mirror never received (run 0fc5ac86 failed exactly
-          # this way). Trigger on the real branch head instead.
-          NEW_HASH="${PR_HEAD_SHA:-$GITHUB_SHA}"
-          # The trigger ref must name a ref that actually exists in the
-          # GitForge repository. On a pull_request event `github.ref_name` is
-          # the synthetic merge ref ("388/merge"), which exists only on
-          # GitHub: the GitForge run had nothing to check out, failed, and the
-          # poll reported that failure. Push events already carry a fully
-          # qualified ref ("refs/heads/main", "refs/tags/v1.2.3").
+          SHA="${PR_HEAD_SHA:-$GITHUB_SHA}"
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            REF_NAME="refs/heads/$PR_HEAD_REF"
+            TARGET_BRANCH="mirror/pr-$PR_NUMBER"
           else
-            REF_NAME="$EVENT_REF"
+            REF="${EVENT_REF#refs/heads/}"
+            TARGET_BRANCH="mirror/$(printf '%s' "$REF" | tr '/' '-')"
           fi
-          PAYLOAD=$(jq -n \
-            --arg repo "$GITFORGE_REPO_ID" \
-            --arg ref "$REF_NAME" \
-            --arg old "${{ github.event.before }}" \
-            --arg new "$NEW_HASH" \
-            '{repo_id:$repo,ref_name:$ref,old_hash:$old,new_hash:$new,working_dir:null}')
-          RESPONSE=$(curl -s -w "\n%{http_code}" -X POST \
-            "$GITFORGE_SCHEDULER_URL/pipelines/trigger" \
-            -H "Authorization: Bearer $GITFORGE_CI_TRIGGER_TOKEN" \
-            -H "Content-Type: application/json" \
-            -d "$PAYLOAD" 2>&1)
+          TARGET_REF="refs/heads/$TARGET_BRANCH"
 
-          HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
-          BODY=$(echo "$RESPONSE" | sed '$d')
-
-          echo "HTTP Code: $HTTP_CODE"
-          echo "Response: $BODY"
-
-          # A 202 with pipeline_run_id null is the durable-trigger contract:
-          # the event is durably queued and the run row lands late (observed
-          # up to 5 min under load), never lost. Treat enqueued-202 as
-          # success even without a run id; the poll step re-queries by
-          # commit hash.
-          if [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "201" ]; then
-            RUN_ID=$(echo "$BODY" | jq -r '.pipeline_run_id // empty')
-            if [ -n "$RUN_ID" ] && [ "$RUN_ID" != "null" ]; then
-              {
-                echo "run_id=$RUN_ID"
-                echo "status=enqueued"
-              } >> "$GITHUB_OUTPUT"
-              echo "Successfully enqueued pipeline run $RUN_ID"
-              exit 0
-            fi
+          # The commit object must be present locally before it can be pushed.
+          # actions/checkout fetches the merge ref for pull requests, which
+          # does not contain the head commit.
+          if ! git cat-file -e "$SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$SHA" ||
+              git fetch --no-tags --depth=1 origin "+refs/pull/$PR_NUMBER/head:refs/remotes/origin/pr-head"
           fi
-          # 202 responses: status may be "queued" (durable trigger, run row
-          # lands late) or "accepted" (run row already created, id in
-          # pipeline_run_id). Both mean the pipeline is enqueued.
-          if [ "$HTTP_CODE" = "202" ] && echo "$BODY" | jq -e '.status == "queued" or (.status == "accepted" and .pipeline_run_id != null)' >/dev/null 2>&1; then
-            RUN_ID=$(echo "$BODY" | jq -r '.pipeline_run_id // empty')
-            {
-              echo "run_id=$RUN_ID"
-              echo "commit=$NEW_HASH"
-              echo "status=enqueued"
-            } >> "$GITHUB_OUTPUT"
-            if [ -n "$RUN_ID" ]; then
-              echo "Enqueued (accepted), pipeline run $RUN_ID"
-            else
-              echo "Durably queued (run row lands late); polling by commit $NEW_HASH"
-            fi
-            exit 0
+          git cat-file -e "$SHA^{commit}"
+
+          # Authenticate with the git credential secret over the extraheader
+          # instead of embedding it in a URL: a URL would land in the job log
+          # and in git's reflog on the remote.
+          AUTH=$(printf '%s' "$GITFORGE_GIT_USERNAME:$GITFORGE_GIT_TOKEN" | base64 -w0)
+          GIT_AUTH=(-c credential.helper= -c "http.extraheader=Authorization: Basic $AUTH")
+
+          REMOTE_SHA=$(git "${GIT_AUTH[@]}" ls-remote "$GITFORGE_GIT_URL" "$TARGET_REF" | awk '{print $1}')
+          if [ "$REMOTE_SHA" = "$SHA" ]; then
+            echo "Commit $SHA is already published at $TARGET_REF; nothing to push."
+          else
+            git "${GIT_AUTH[@]}" push "$GITFORGE_GIT_URL" "$SHA:$TARGET_REF"
+            echo "Published $SHA at $TARGET_REF; the platform push trigger starts the run."
           fi
 
-          echo "GitForge enqueue failed (HTTP $HTTP_CODE); refusing to bypass GitForge" >&2
-          exit 1
+          {
+            echo "commit=$SHA"
+            echo "status=enqueued"
+            echo "target_ref=$TARGET_REF"
+          } >> "$GITHUB_OUTPUT"
 
   # Poll GitForge for build status (when GitForge is available)
   poll-build:
     name: Poll GitForge Build Status
-    needs: enqueue-build
-    if: needs.enqueue-build.outputs.build_status == 'enqueued'
+    needs: publish-build
+    if: needs.publish-build.outputs.build_status == 'enqueued'
     runs-on: ${{ !github.event.pull_request.head.repo.fork && fromJSON('["self-hosted", "linux", "x64", "gitforge-github"]') || 'ubuntu-latest' }}
     outputs:
       terminal_status: ${{ steps.poll.outputs.terminal_status }}
@@ -170,12 +158,13 @@ jobs:
         run: |
           set -euo pipefail
           echo "Build enqueued, polling GitForge for status..."
-          RUN_ID='${{ needs.enqueue-build.outputs.run_id }}'
-          COMMIT='${{ needs.enqueue-build.outputs.commit }}'
+          RUN_ID='${{ needs.publish-build.outputs.run_id }}'
+          COMMIT='${{ needs.publish-build.outputs.commit }}'
           STATUS_URL="$GITFORGE_API_URL/api/pipeline-runs/$RUN_ID"
 
-          # Durable-trigger path: no run id yet. Re-query by commit hash
-          # until the run row lands (observed latency: up to 5 min).
+          # No run id yet: the platform's push trigger creates the run for
+          # the published commit, and its row lands late (observed latency:
+          # up to 5 min). Re-query by commit hash until it appears.
           # The runs listing has no commit filter; fetch the repo's newest
           # runs and match client-side (the trigger's run is at the head
           # of the list within seconds of enqueueing).
@@ -269,13 +258,13 @@ jobs:
   # Report final status to GitHub
   report-status:
     name: Report Build Status
-    needs: [enqueue-build, poll-build]
+    needs: [publish-build, poll-build]
     if: always() && vars.GITFORGE_ENABLED == 'true' && !github.event.pull_request.head.repo.fork
     runs-on: ${{ !github.event.pull_request.head.repo.fork && fromJSON('["self-hosted", "linux", "x64", "gitforge-github"]') || 'ubuntu-latest' }}
     steps:
       - name: Report completion
         run: |
-          echo "GitForge enqueue status: ${{ needs.enqueue-build.outputs.build_status }}"
+          echo "GitForge publish status: ${{ needs.publish-build.outputs.build_status }}"
           echo "GitForge poll job result: ${{ needs.poll-build.result }}"
           echo "GitForge terminal status: ${{ needs.poll-build.outputs.terminal_status || 'not-reached' }}"
           if [ "${{ needs.poll-build.result }}" != "success" ]; then

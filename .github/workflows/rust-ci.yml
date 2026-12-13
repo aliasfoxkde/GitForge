@@ -1,4 +1,26 @@
-name: Rust CI
+# Rust CI — the MIRROR's fast-feedback subset.
+#
+# GitForge is the primary CI/CD platform for this project; GitHub is a backup
+# mirror. The authoritative Rust gates (clippy --all-targets, the workspace
+# test suite, the serialized suite, the line-coverage gate, the docker
+# integration tests and the fuzz smoke) run in the GitForge pipeline
+# (.gitforge.yml, image dsc-ci-rust:19) and are reported back onto the pull
+# request by the "Poll/Report Build Status" job in gitforge-ci.yml.
+#
+# This file used to duplicate those gates as GitHub Actions jobs on the
+# self-hosted `gitforge-github` runner. That runner lives on the same host as
+# the GitForge CI workloads and the host build lease, so each mirror run
+# compiled the whole workspace twice: once in the container pipeline and once
+# here. The duplicate compiles starved the host build lease — on 2026-12-13
+# the backend-fixed release's coverage measurement sat behind "waiting for
+# host build admission" for the whole session because of it — and it also
+# bypassed the lease's workspace-build rule via GITHUB_ACTIONS=true.
+#
+# What stays here is the part that is cheap and NOT covered by the GitForge
+# pipeline: formatting, shell lint, workflow lint, the dependency security
+# audit and the cargo-vet supply-chain check. None of them compile the
+# workspace, so they cost the host almost nothing.
+name: Rust CI (mirror fast feedback)
 
 on:
   push:
@@ -21,10 +43,10 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # The self-hosted runner uses a host-build-lease wrapper that blocks
-  # --workspace builds unless GITHUB_ACTIONS is true. Without this the
-  # Rust build and test steps always exit 75 and the entire CI pipeline
-  # fails with "workspace-wide Cargo validation must use the managed host queue".
+  # Kept for the jobs that still install Rust tooling on the self-hosted
+  # runner (cargo-audit, cargo-vet). No job here compiles the workspace, so
+  # the lease's workspace-build rule no longer applies; nothing in this file
+  # needs to defeat it.
   GITHUB_ACTIONS: "true"
 
 jobs:
@@ -43,20 +65,6 @@ jobs:
         run: cargo fmt --all -- --check
 
   # ─── Linting ────────────────────────────────────────────────────────────────
-  clippy:
-    name: Clippy
-    runs-on: ${{ !github.event.pull_request.head.repo.fork && fromJSON('["self-hosted", "linux", "x64", "gitforge-github"]') || 'ubuntu-latest' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
-          components: clippy
-      - name: Run clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-  # ─── Shell linting ──────────────────────────────────────────────────────────
   shellcheck:
     name: ShellCheck
     runs-on: ubuntu-latest
@@ -91,112 +99,6 @@ jobs:
   # (F40). GITFORGE_DOCKER_TIMEOUT_SECS raises that client timeout so the
   # tests stay real — they still use Docker — while waiting out contention;
   # GITFORGE_SANDBOX_ACQUIRE_SECS raises the acquire window alongside it.
-  test:
-    name: Test
-    runs-on: ${{ !github.event.pull_request.head.repo.fork && fromJSON('["self-hosted", "linux", "x64", "gitforge-github"]') || 'ubuntu-latest' }}
-    env:
-      GITFORGE_DOCKER_TIMEOUT_SECS: "600"
-      GITFORGE_SANDBOX_ACQUIRE_SECS: "300"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
-      - name: Run tests
-        run: cargo test --workspace --locked --no-fail-fast
-
-  # ─── Serialized test run ───────────────────────────────────────────────────
-  # This is a deterministic single-threaded run, not a race detector. A real
-  # race detector requires a separate supported toolchain/target strategy.
-  test-serialized:
-    name: Test (Serialized)
-    runs-on: ${{ !github.event.pull_request.head.repo.fork && fromJSON('["self-hosted", "linux", "x64", "gitforge-github"]') || 'ubuntu-latest' }}
-    env:
-      GITFORGE_DOCKER_TIMEOUT_SECS: "600"
-      GITFORGE_SANDBOX_ACQUIRE_SECS: "300"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
-          components: rust-src
-      - name: Verify native build dependencies
-        run: |
-          pkg-config --exists systemd libudev openssl
-          echo "native development dependencies are available on the managed runner"
-      - name: Run serialized tests
-        run: cargo test --workspace --locked --no-fail-fast -- --test-threads=1
-
-  # ─── Coverage ───────────────────────────────────────────────────────────────
-  # Runs the same sandbox-backed tests as `test`/`test-serialized` above on
-  # the same self-hosted runner, so it needs the same F40 Docker-timeout
-  # dial (missed in the first F40 fix — Coverage went red with the identical
-  # 120 s-timeout signature on 2026-09-24 while the Test jobs stayed green).
-  coverage:
-    name: Coverage
-    runs-on: ${{ !github.event.pull_request.head.repo.fork && fromJSON('["self-hosted", "linux", "x64", "gitforge-github"]') || 'ubuntu-latest' }}
-    env:
-      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
-      GITFORGE_DOCKER_TIMEOUT_SECS: "600"
-      GITFORGE_SANDBOX_ACQUIRE_SECS: "300"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
-          components: rust-src
-      - name: Verify native build dependencies
-        run: |
-          pkg-config --exists systemd libudev openssl
-          echo "native development dependencies are available on the managed runner"
-      - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@562f912bf8a1174eb1007c4afe216a9187a8d722 # cargo-llvm-cov
-      - name: Generate coverage report
-        run: cargo llvm-cov --workspace --all-features --locked --no-fail-fast --cobertura --output-path cobertura.xml -- --test-threads=1
-
-      - name: Publish coverage diagnostics
-        if: ${{ always() && hashFiles('cobertura.xml') != '' }}
-        run: |
-          python3 - <<'PY'
-          import xml.etree.ElementTree as ET
-
-          root = ET.parse("cobertura.xml").getroot()
-          rate = float(root.attrib["line-rate"]) * 100
-          covered = root.attrib.get("lines-covered", "unknown")
-          valid = root.attrib.get("lines-valid", "unknown")
-          print(f"Coverage line rate: {rate:.4f}% ({covered}/{valid} lines)")
-          if rate < 79.9:
-              raise SystemExit("Coverage line rate is below the required 79.9% threshold")
-          PY
-
-      - name: Upload coverage report
-        if: ${{ always() && hashFiles('cobertura.xml') != '' }}
-        # Coverage generation and the threshold above are the required gate.
-        # Artifact retention is diagnostic and must not block a valid build
-        # when the repository-level Actions artifact quota is exhausted.
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: rust-coverage-${{ github.run_id }}
-          path: cobertura.xml
-          if-no-files-found: error
-
-      - name: Upload coverage to Codecov
-        if: ${{ env.CODECOV_TOKEN != '' }}
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        with:
-          files: ./cobertura.xml
-          fail_ci_if_error: true
-        env:
-          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
-      - name: Report coverage artifact status
-        if: ${{ env.CODECOV_TOKEN == '' }}
-        run: echo 'CODECOV_TOKEN is not configured; coverage threshold passed and upload was skipped.'
-
-  # ─── Security Audit ─────────────────────────────────────────────────────────
   security:
     name: Security Audit
     runs-on: ${{ !github.event.pull_request.head.repo.fork && fromJSON('["self-hosted", "linux", "x64", "gitforge-github"]') || 'ubuntu-latest' }}
@@ -231,15 +133,3 @@ jobs:
         run: cargo vet
 
   # ─── Build ──────────────────────────────────────────────────────────────────
-  build:
-    name: Build
-    runs-on: ${{ !github.event.pull_request.head.repo.fork && fromJSON('["self-hosted", "linux", "x64", "gitforge-github"]') || 'ubuntu-latest' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: stable
-          targets: x86_64-unknown-linux-musl
-      - name: Build release
-        run: cargo build --workspace --release --locked
