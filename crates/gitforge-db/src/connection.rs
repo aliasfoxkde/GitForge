@@ -1146,6 +1146,38 @@ impl Pool {
             Error::database(format!("failed to create idx_pipeline_runs_repo_created: {e}"))
         })?;
 
+        // Permanently-failed CI triggers land here instead of being silently
+        // dropped (git-server dead_letter_cleanup_loop purges entries older
+        // than 30 days). The table was written to and deleted from by the
+        // git-server but never created here, so every cleanup pass failed
+        // with "no such table" and a dead trigger could not be persisted.
+        // Mirrors migrations/002_dead_letter.sql in SQLite conventions.
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS ci_trigger_dead_letter (
+                id TEXT PRIMARY KEY,
+                payload TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT
+            )
+            "#,
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            Error::database(format!(
+                "failed to create ci_trigger_dead_letter table: {e}"
+            ))
+        })?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_dead_letter_created ON ci_trigger_dead_letter(created_at DESC)",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| Error::database(format!("failed to create idx_dead_letter_created: {e}")))?;
+
         tracing::info!("database migrations completed successfully");
         Ok(())
     }
@@ -1175,6 +1207,28 @@ mod tests {
         let pool = Pool::memory().await.unwrap();
         let result = pool.migrate().await;
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn ci_trigger_dead_letter_table_is_created_by_migrate() {
+        let pool = Pool::memory().await.unwrap();
+        pool.migrate().await.unwrap();
+        let table = sqlx::query_scalar::<_, String>(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'ci_trigger_dead_letter'",
+        )
+        .fetch_optional(pool.pool())
+        .await
+        .unwrap();
+        assert_eq!(table.as_deref(), Some("ci_trigger_dead_letter"));
+        // The git-server cleanup loop deletes by created_at; the index must
+        // exist so the purge stays proportional to the table.
+        let index = sqlx::query_scalar::<_, String>(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_dead_letter_created'",
+        )
+        .fetch_optional(pool.pool())
+        .await
+        .unwrap();
+        assert_eq!(index.as_deref(), Some("idx_dead_letter_created"));
     }
 
     #[tokio::test]

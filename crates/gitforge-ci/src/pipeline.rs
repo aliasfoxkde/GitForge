@@ -323,9 +323,8 @@ impl StepDefinition {
     }
 }
 
-lazy_static::lazy_static! {
-    static ref EMPTY_ENV: HashMap<String, String> = HashMap::new();
-}
+static EMPTY_ENV: std::sync::LazyLock<HashMap<String, String>> =
+    std::sync::LazyLock::new(HashMap::new);
 
 const PIPELINE_KEYS: &[&str] = &[
     "name",

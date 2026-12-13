@@ -1398,7 +1398,6 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "gitforge-common",
- "lazy_static",
  "serde",
  "serde_json",
  "serde_yaml",
