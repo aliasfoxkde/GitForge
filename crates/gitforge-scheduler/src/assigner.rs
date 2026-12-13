@@ -2021,14 +2021,20 @@ impl Scheduler {
                     // Let the durable database win races between scheduler
                     // instances before mutating this scheduler's mirror.
                     if let Some(pool) = &self.db_pool {
-                        match gitforge_db::queries::JobQueries::assign_with_lease(
-                            pool,
+                        let pool = pool.clone();
+                        // Release the write lock while SQLite commits:
+                        // heartbeats, polls, and cancellations need it, and
+                        // the durable row is the authority in the meantime.
+                        drop(state);
+                        let durable = gitforge_db::queries::JobQueries::assign_with_lease(
+                            &pool,
                             job_id,
                             r_id,
                             &lease_token,
                         )
-                        .await
-                        {
+                        .await;
+                        state = self.state.write().await;
+                        match durable {
                             Ok(true) => {}
                             Ok(false) => {
                                 state.queue.remove(job_id);
@@ -2057,6 +2063,13 @@ impl Scheduler {
                                 skipped.insert(job_id);
                                 continue;
                             }
+                        }
+                        // The mirror may have changed while the lock was
+                        // released (operator cancellation, another pass).
+                        // Never resurrect a job that has left the queue.
+                        if !state.queue.contains(job_id) || state.cancelled_jobs.contains(&job_id) {
+                            tracing::debug!(%job_id, "assignment abandoned: job left the queue while the lease was persisted");
+                            continue;
                         }
                     }
 
