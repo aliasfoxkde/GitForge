@@ -90,6 +90,15 @@ jobs:
       # instead of being a stored token: access tokens expire after 7 days,
       # so a stored token would silently break the bridge every week.
       - name: Validate GitForge configuration
+        env:
+          # The git-side credentials are step-scoped: the validation step
+          # checks that they are present, and the publish step below uses
+          # them to push the head commit. They are secrets, so they are
+          # injected here rather than declared in the workflow-level env
+          # block.
+          GITFORGE_GIT_URL: ${{ vars.GITFORGE_GIT_URL }}
+          GITFORGE_GIT_USERNAME: ${{ secrets.GITFORGE_GIT_USERNAME }}
+          GITFORGE_GIT_TOKEN: ${{ secrets.GITFORGE_GIT_TOKEN }}
         run: |
           set -euo pipefail
           : "${GITFORGE_API_URL:?GITFORGE_API_URL is required}"
