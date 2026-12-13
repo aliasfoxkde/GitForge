@@ -82,9 +82,16 @@ jobs:
           # an object its mirror never received (run 0fc5ac86 failed exactly
           # this way). Trigger on the real branch head instead.
           NEW_HASH="${{ github.event.pull_request.head.sha || github.sha }}"
+          # The trigger ref must name a ref that actually exists in the
+          # GitForge repository. On a pull_request event `github.ref_name` is
+          # the synthetic merge ref ("388/merge"), which exists only on
+          # GitHub: the GitForge run had nothing to check out, failed, and the
+          # poll reported that failure. Push events already carry a fully
+          # qualified ref ("refs/heads/main", "refs/tags/v1.2.3").
+          REF_NAME="${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.event.pull_request.head.ref) || github.ref }}"
           PAYLOAD=$(jq -n \
             --arg repo "$GITFORGE_REPO_ID" \
-            --arg ref "${{ github.ref_name }}" \
+            --arg ref "$REF_NAME" \
             --arg old "${{ github.event.before }}" \
             --arg new "$NEW_HASH" \
             '{repo_id:$repo,ref_name:$ref,old_hash:$old,new_hash:$new,working_dir:null}')
