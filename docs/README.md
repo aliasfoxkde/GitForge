@@ -1,63 +1,50 @@
 # GitForge Documentation
 
-This directory contains both current product documentation and historical planning notes. Use this page as the entry point.
+This directory contains the canonical GitForge documentation. Use this page as the entry point.
 
 ## Canonical Docs
 
 | Need | Document |
 |------|----------|
-| Master plan (phases, findings ledger) | [planning/MASTER_PLAN_2026-09-20.md](planning/MASTER_PLAN_2026-09-20.md) |
-| Current campaign plan | [planning/CAMPAIGN_PLAN_2026-09-28.md](planning/CAMPAIGN_PLAN_2026-09-28.md) |
-| Current improvement backlog | [planning/IMPROVEMENTS.md](planning/IMPROVEMENTS.md) |
-| Current handoff / live state | [planning/HANDOFF.md](planning/HANDOFF.md) |
-| Code quality audit | [AUDIT.md](AUDIT.md) |
 | Architecture overview | [ARCHITECTURE.md](ARCHITECTURE.md) |
-| API reference | [API.md](API.md) |
-| Local operations | [RUNBOOK.md](RUNBOOK.md) |
+| API Reference | [API.md](API.md) |
 | Deployment | [DEPLOYMENT.md](DEPLOYMENT.md) |
-| Testing | [TESTING_STRATEGY.md](TESTING_STRATEGY.md) |
+| Runbook | [RUNBOOK.md](RUNBOOK.md) |
 | Contributing | [CONTRIBUTING.md](CONTRIBUTING.md) |
-| Security policy | [SECURITY.md](SECURITY.md) |
-| Recent changes | [CHANGELOG_RECENT.md](CHANGELOG_RECENT.md) |
-| Authentication design | [AUTH_DESIGN.md](AUTH_DESIGN.md) |
-| AI code review | [AI_CODE_REVIEW.md](AI_CODE_REVIEW.md) |
-| Git hooks | [HOOKS.md](HOOKS.md) |
-| macOS build plan | [MACOS_BUILD.md](MACOS_BUILD.md) |
-| Branch strategy | [BRANCH_STRATEGY.md](BRANCH_STRATEGY.md) |
-| Build queue plan | [BUILD_QUEUE_PLAN.md](BUILD_QUEUE_PLAN.md) |
-| Dated audits | [audits/](audits/) |
-| Dated handoffs | [handoffs/](handoffs/) |
-| Comprehensive execution plan | [planning/COMPREHENSIVE_EXECUTION_PLAN_2026-08-28.md](planning/COMPREHENSIVE_EXECUTION_PLAN_2026-08-28.md) |
+| Testing Strategy | [TESTING_STRATEGY.md](TESTING_STRATEGY.md) |
+| CI/CD Pipeline | [HOOKS.md](HOOKS.md) |
+| Branch Strategy | [BRANCH_STRATEGY.md](BRANCH_STRATEGY.md) |
+| Security | [SECURITY.md](SECURITY.md) |
+| Audit | [AUDIT.md](AUDIT.md) |
+| Release Readiness | [RELEASE_READINESS.md](RELEASE_READINESS.md) |
+| Recent Changes | [CHANGELOG_RECENT.md](CHANGELOG_RECENT.md) |
+| CI Runner Trust Policy | [CI_RUNNER_TRUST_POLICY.md](CI_RUNNER_TRUST_POLICY.md) |
+| Auth Design | [AUTH_DESIGN.md](AUTH_DESIGN.md) |
+| Harness Job Contract | [HARNESS_JOB_CONTRACT_V1.md](HARNESS_JOB_CONTRACT_V1.md) |
+| Handoff Plan | [HANDOFF_PLAN.md](HANDOFF_PLAN.md) |
+| AI Code Review | [AI_CODE_REVIEW.md](AI_CODE_REVIEW.md) |
+| Master Plan | [MASTER_PLAN.md](MASTER_PLAN.md) |
+| Deployment Checklist | [DEPLOYMENT_CHECKLIST.md](DEPLOYMENT_CHECKLIST.md) |
+| Refined-Github Insights | [REFINED-GITHUB-INSIGHTS.md](REFINED-GITHUB-INSIGHTS.md) |
 
-`audits/` holds [CODE_SMELLS_2026-09-20.md](audits/CODE_SMELLS_2026-09-20.md) and
-[AEGIS_BASELINE_2026-09-20.md](audits/AEGIS_BASELINE_2026-09-20.md);
-`handoffs/` holds [REPO_STATE_AUDIT_2026-09-20.md](handoffs/REPO_STATE_AUDIT_2026-09-20.md).
+## Architecture Decision Records
 
-## Historical Or Supporting Docs
+| ADR | Description |
+|-----|-------------|
+| [adr-20260905-code-review-contract](architecture/adr-20260905-code-review-contract.md) | Code review contract |
+| [adr-20261010-ci-boot-ordering-consumer-first](architecture/adr-20261010-ci-boot-ordering-consumer-first.md) | CI boot ordering |
+| [adr-20261010-sqlx-connection-poisoning](architecture/adr-20261010-sqlx-connection-poisoning-defense.md) | SQLx connection poisoning |
+| [adr-20261010-runner-heartbeat](architecture/adr-20261010-runner-heartbeat-plus-durable-job-timeouts.md) | Runner heartbeat |
 
-These documents may contain useful design intent, but they are not the source of truth for current implementation status:
+## Build Queue
 
-- [HANDOFF_PLAN.md](HANDOFF_PLAN.md) — historical; declares itself superseded by the planning documents
-- [PLAN.md](PLAN.md)
-- [PLAN_NEXT_PHASE.md](PLAN_NEXT_PHASE.md)
-- [MASTER_PLAN.md](MASTER_PLAN.md)
-- [TASKS.md](TASKS.md)
-- [PROGRESS.md](PROGRESS.md)
-- [planning/](planning/)
-- [project_notes/](project_notes/)
-- [template-dev/](template-dev/)
+| Doc | Description |
+|-----|-------------|
+| [SETUP.md](build-queue/SETUP.md) | Build queue setup |
+| [ENFORCEMENT.md](build-queue/ENFORCEMENT.md) | Enforcement policy |
 
-When there is disagreement, prefer the canonical docs above and verify against code.
+## Progress Receipts
 
-## Handoff Rule
-
-Follow-on AI agents should start with:
-
-1. [planning/HANDOFF.md](planning/HANDOFF.md) — live session state
-2. [planning/IMPROVEMENTS.md](planning/IMPROVEMENTS.md) — live improvement backlog
-3. The source files linked by the current phase
-4. The verification commands in [TESTING_STRATEGY.md](TESTING_STRATEGY.md)
-
-Historical context, useful but not authoritative: [HANDOFF_PLAN.md](HANDOFF_PLAN.md),
-[planning/COMPREHENSIVE_EXECUTION_PLAN_2026-08-28.md](planning/COMPREHENSIVE_EXECUTION_PLAN_2026-08-28.md),
-and [AUDIT.md](AUDIT.md).
+| File | Description |
+|------|-------------|
+| [API_CONTAINER_BUILD_HEALTHCHECK_RECEIPT](progress/API_CONTAINER_BUILD_HEALTHCHECK_RECEIPT_2026-09-05.md) | API container build health check |

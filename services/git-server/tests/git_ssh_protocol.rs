@@ -236,6 +236,14 @@ async fn spawn_server() -> TestServer {
         None,
     );
 
+    // Capture the server's stdout and stderr into one file inside this
+    // test's own temporary directory. A fixed path such as
+    // `/var/tmp/ssh-server.log` is not present on every runner, and it
+    // makes concurrent runs share (and truncate) a single file.
+    let log_path = base.join("ssh-server.log");
+    let log_file = std::fs::File::create(&log_path)
+        .unwrap_or_else(|e| panic!("create server log at {log_path:?}: {e}"));
+
     let host_key_path = ssh_dir.join("host_ed25519");
     let ssh_port = free_port();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_git-server"))
@@ -245,12 +253,8 @@ async fn spawn_server() -> TestServer {
         .env("DATABASE_URL", format!("sqlite:{}", db_path.display()))
         .env("GITFORGE_SSH_HOST_KEY", &host_key_path)
         .env("RUST_LOG", "debug")
-        .stdout(Stdio::from(
-            std::fs::File::create("/var/tmp/ssh-server.log").unwrap(),
-        ))
-        .stderr(Stdio::from(
-            std::fs::File::create("/var/tmp/ssh-server.log").unwrap(),
-        ))
+        .stdout(Stdio::from(log_file.try_clone().expect("clone server log")))
+        .stderr(Stdio::from(log_file))
         .spawn()
         .expect("spawn git-server binary");
 

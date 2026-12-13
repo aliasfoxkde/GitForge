@@ -257,9 +257,65 @@ async fn execute_tolerating_duplicate(pool: &SqlitePool, statement: &'static str
     }
 }
 
+/// How many times a pool connect may be attempted before the failure is
+/// reported. One retry is enough for the case this exists for: a cold
+/// WAL-mode SQLite file whose creation (fsync-heavy) outruns the pool's
+/// acquire timeout on a loaded host.
+const CONNECT_ATTEMPTS: usize = 3;
+
+/// Pause between connect attempts.
+const CONNECT_RETRY_DELAY: Duration = Duration::from_secs(2);
+
+/// Open the pool, retrying a timed-out connect.
+///
+/// The acquire timeout bounds *one* attempt, and it is deliberately short
+/// (see [`Pool::new`]): a starved waiter must fail fast. That bound also
+/// governs the very first connection, and creating a fresh WAL database
+/// under host load can outrun it — the CI test job failed that way on
+/// 2026-12-13 (`pool timed out while waiting for an open connection` in
+/// `gitforge-cli`'s admin bootstrap, on a loaded CI host). Retrying the
+/// connect keeps the fail-fast property for every caller that already
+/// holds a pool — checkouts still time out at the caller's bound — while
+/// giving a cold start the second chance it needs.
+async fn connect_with_retry<F, Fut>(mut connect: F) -> std::result::Result<SqlitePool, sqlx::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<SqlitePool, sqlx::Error>>,
+{
+    let mut attempt = 1;
+    loop {
+        match connect().await {
+            Ok(pool) => return Ok(pool),
+            Err(sqlx::Error::PoolTimedOut) if attempt < CONNECT_ATTEMPTS => {
+                tracing::warn!(attempt, "pool connect timed out; retrying the connect");
+                tokio::time::sleep(CONNECT_RETRY_DELAY).await;
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 impl Pool {
     /// Create a new connection pool from a database URL or file path
     pub async fn new(database_url: &str) -> Result<Self> {
+        Self::new_with_acquire_timeout(database_url, Duration::from_secs(10)).await
+    }
+
+    /// Create a pool with an explicit acquire timeout.
+    ///
+    /// The 10 s bound in [`Pool::new`] is a deliberate fail-fast guard for
+    /// the scheduler's hot loops (measured 2026-10-25: an hour of `pool
+    /// timed out` warnings with zero job containers). It is the right bound
+    /// for a caller that must fail fast, but it is not a property of the
+    /// database: a caller that legitimately waits longer - a test that
+    /// opens a fresh pool while a sibling test saturates the machine, or a
+    /// maintenance path that must outlast a long writer - needs the bound
+    /// to be its own choice rather than a fixed constant it cannot see.
+    pub async fn new_with_acquire_timeout(
+        database_url: &str,
+        acquire_timeout: Duration,
+    ) -> Result<Self> {
         // Handle file paths - SQLite uses file: prefix or bare paths
         let connect_url =
             if database_url.starts_with("sqlite:") || database_url.starts_with("file:") {
@@ -291,22 +347,25 @@ impl Pool {
             .busy_timeout(Duration::from_secs(30))
             .foreign_keys(true);
 
-        let pool = SqlitePoolOptions::new()
-            .max_connections(5)
-            // A starved waiter must fail fast, not hang its caller: with
-            // no acquire timeout, a scheduler refresh that cannot get a
-            // connection blocks its whole loop, jobs sit `queued` with no
-            // executor, and the wedge is silent until an operator restarts
-            // the unit (measured 2026-10-25: ~1 h of `pool timed out`
-            // warnings with zero job containers). 10 s bounds one wait to
-            // well under the callers' own retry periods, so a starved
-            // cycle degrades to visible errors that the retry paths
-            // absorb instead of a dead scheduler.
-            .acquire_timeout(Duration::from_secs(10))
-            .before_acquire(|conn, _meta| heal_poisoned_connection(conn))
-            .connect_with(options)
-            .await
-            .map_err(|e| Error::database(format!("failed to connect to database: {e}")))?;
+        let pool = connect_with_retry(|| {
+            SqlitePoolOptions::new()
+                .max_connections(5)
+                // A starved waiter must fail fast, not hang its caller: with
+                // no acquire timeout, a scheduler refresh that cannot get a
+                // connection blocks its whole loop, jobs sit `queued` with no
+                // executor, and the wedge is silent until an operator restarts
+                // the unit (measured 2026-10-25: ~1 h of `pool timed out`
+                // warnings with zero job containers). The default 10 s bounds
+                // one wait to well under the callers' own retry periods, so a
+                // starved cycle degrades to visible errors that the retry paths
+                // absorb instead of a dead scheduler; a caller that needs a
+                // different bound passes it to `new_with_acquire_timeout`.
+                .acquire_timeout(acquire_timeout)
+                .before_acquire(|conn, _meta| heal_poisoned_connection(conn))
+                .connect_with(options.clone())
+        })
+        .await
+        .map_err(|e| Error::database(format!("failed to connect to database: {e}")))?;
 
         Ok(Self { pool })
     }
@@ -656,6 +715,11 @@ impl Pool {
             "ALTER TABLE runners ADD COLUMN pause_generation INTEGER NOT NULL DEFAULT 0",
         )
         .await?;
+        execute_tolerating_duplicate(
+            &self.pool,
+            "ALTER TABLE runners ADD COLUMN labels TEXT NOT NULL DEFAULT '[]'",
+        )
+        .await?;
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS runner_drain_receipts (runner_id TEXT PRIMARY KEY REFERENCES runners(id) ON DELETE CASCADE, generation INTEGER NOT NULL, active_job_ids TEXT NOT NULL, owned_container_ids TEXT NOT NULL, acknowledged_at TEXT NOT NULL)",
         )
@@ -743,6 +807,7 @@ impl Pool {
                 step_working_directories TEXT NOT NULL DEFAULT '[]',
                 working_dir TEXT,
                 timeout_secs INTEGER NOT NULL DEFAULT 300,
+                runs_on TEXT NOT NULL DEFAULT '[]',
                 result_json TEXT,
                 FOREIGN KEY (pipeline_run_id) REFERENCES pipeline_runs(id),
                 FOREIGN KEY (runner_id) REFERENCES runners(id)
@@ -777,10 +842,14 @@ impl Pool {
             // capacity; 'standard' keeps pre-lane rows dispatchable.
             "ALTER TABLE jobs ADD COLUMN lane TEXT NOT NULL DEFAULT 'standard'",
             // Durable queue-reason (#338): why the assigner last deferred
-            // this job (lane_limit, scratch_headroom, ...). NULL once the
+            // this job (lane_limit, fast_reserved_capacity, ...). NULL once the
             // job is assigned; surfaced in queue status so a queued job
             // explains its wait instead of just reading 'queued'.
             "ALTER TABLE jobs ADD COLUMN deferred_reason TEXT",
+            // Capability requirements (DRS-505): JSON array of runner labels
+            // a job requires. '[]' matches every runner, keeping pre-505
+            // rows dispatchable unchanged.
+            "ALTER TABLE jobs ADD COLUMN runs_on TEXT NOT NULL DEFAULT '[]'",
         ] {
             execute_tolerating_duplicate(&self.pool, statement).await?;
         }
@@ -1118,6 +1187,38 @@ impl Pool {
             Error::database(format!("failed to create idx_pipeline_runs_repo_created: {e}"))
         })?;
 
+        // Permanently-failed CI triggers land here instead of being silently
+        // dropped (git-server dead_letter_cleanup_loop purges entries older
+        // than 30 days). The table was written to and deleted from by the
+        // git-server but never created here, so every cleanup pass failed
+        // with "no such table" and a dead trigger could not be persisted.
+        // Mirrors migrations/002_dead_letter.sql in SQLite conventions.
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS ci_trigger_dead_letter (
+                id TEXT PRIMARY KEY,
+                payload TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT
+            )
+            "#,
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            Error::database(format!(
+                "failed to create ci_trigger_dead_letter table: {e}"
+            ))
+        })?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_dead_letter_created ON ci_trigger_dead_letter(created_at DESC)",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| Error::database(format!("failed to create idx_dead_letter_created: {e}")))?;
+
         tracing::info!("database migrations completed successfully");
         Ok(())
     }
@@ -1135,6 +1236,47 @@ impl Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn connect_with_retry_retries_a_timed_out_connect() {
+        // A cold WAL create under load can outrun the acquire timeout; the
+        // connect is retried instead of failing the caller.
+        let attempts = AtomicUsize::new(0);
+        let pool = SqlitePoolOptions::new()
+            .connect_with(SqliteConnectOptions::from_str("sqlite::memory:").unwrap())
+            .await
+            .unwrap();
+        let result = connect_with_retry(|| {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            let pool = pool.clone();
+            async move {
+                if attempt < CONNECT_ATTEMPTS {
+                    Err(sqlx::Error::PoolTimedOut)
+                } else {
+                    Ok(pool)
+                }
+            }
+        })
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(attempts.load(Ordering::SeqCst), CONNECT_ATTEMPTS);
+    }
+
+    #[tokio::test]
+    async fn connect_with_retry_does_not_retry_other_failures() {
+        // Only a timeout is worth a second attempt: every other error is a
+        // verdict about the URL or the file, and retrying it just delays
+        // the report.
+        let attempts = AtomicUsize::new(0);
+        let result: std::result::Result<SqlitePool, sqlx::Error> = connect_with_retry(|| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            async { Err(sqlx::Error::RowNotFound) }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
 
     #[tokio::test]
     async fn test_memory_pool_creation() {
@@ -1147,6 +1289,28 @@ mod tests {
         let pool = Pool::memory().await.unwrap();
         let result = pool.migrate().await;
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn ci_trigger_dead_letter_table_is_created_by_migrate() {
+        let pool = Pool::memory().await.unwrap();
+        pool.migrate().await.unwrap();
+        let table = sqlx::query_scalar::<_, String>(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'ci_trigger_dead_letter'",
+        )
+        .fetch_optional(pool.pool())
+        .await
+        .unwrap();
+        assert_eq!(table.as_deref(), Some("ci_trigger_dead_letter"));
+        // The git-server cleanup loop deletes by created_at; the index must
+        // exist so the purge stays proportional to the table.
+        let index = sqlx::query_scalar::<_, String>(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_dead_letter_created'",
+        )
+        .fetch_optional(pool.pool())
+        .await
+        .unwrap();
+        assert_eq!(index.as_deref(), Some("idx_dead_letter_created"));
     }
 
     #[tokio::test]

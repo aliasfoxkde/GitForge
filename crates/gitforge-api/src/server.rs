@@ -6,7 +6,7 @@ use crate::routes::{
     ssh_key_routes, user_routes, webhook_routes, RepoStorageRoot,
 };
 use axum::{
-    extract::Extension,
+    extract::{DefaultBodyLimit, Extension},
     http::StatusCode,
     middleware,
     response::IntoResponse,
@@ -216,6 +216,12 @@ impl ApiServer {
             .layer(Extension(metrics_arc))
             .merge(auth_routes)
             .nest("/api", protected_routes);
+        // Reject oversized request bodies at the router boundary. Every
+        // route accepts small JSON (or form-ish payloads); nothing takes
+        // binary uploads, so 1 MiB is a generous ceiling and keeps a
+        // single client from exhausting memory.
+        let app = app.layer(DefaultBodyLimit::max(1024 * 1024));
+
         let app = if telemetry_public {
             app
         } else {
@@ -310,24 +316,17 @@ impl ApiServer {
 
 /// Health check endpoint
 async fn health_check(Extension(pool): Extension<Arc<Pool>>) -> impl IntoResponse {
-    let db_status = match pool.health_check().await {
-        Ok(()) => "connected",
-        Err(e) => {
-            tracing::warn!("database health check failed: {}", e);
-            "disconnected"
-        }
-    };
-
-    let overall_status = if db_status == "connected" {
-        "healthy"
-    } else {
-        "unhealthy"
-    };
+    // A liveness probe reports whether the process is up; internal
+    // connectivity details stay out of the response body so an anonymous
+    // caller learns nothing about the instance beyond up/down.
+    let healthy = pool.health_check().await.is_ok();
+    if !healthy {
+        tracing::warn!("database health check failed");
+    }
 
     Json(HealthResponse {
-        status: overall_status.to_string(),
+        status: if healthy { "healthy" } else { "unhealthy" }.to_string(),
         timestamp: chrono::Utc::now().to_rfc3339(),
-        database: db_status.to_string(),
     })
 }
 
@@ -336,7 +335,6 @@ async fn health_check(Extension(pool): Extension<Arc<Pool>>) -> impl IntoRespons
 pub struct HealthResponse {
     pub status: String,
     pub timestamp: String,
-    pub database: String,
 }
 
 /// Metrics endpoint handler
@@ -427,11 +425,10 @@ mod tests {
         let response = HealthResponse {
             status: "healthy".to_string(),
             timestamp: "2024-01-01T00:00:00Z".to_string(),
-            database: "connected".to_string(),
         };
         let json = serde_json::to_string(&response).unwrap();
         assert!(json.contains("healthy"));
-        assert!(json.contains("connected"));
+        assert!(!json.contains("connected"));
     }
 
     #[test]

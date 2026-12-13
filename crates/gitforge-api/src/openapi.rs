@@ -149,16 +149,16 @@ mod tests {
         assert!(paths.contains_key("/auth/logout"));
         assert!(paths.contains_key("/auth/status"));
         assert!(paths.contains_key("/health"));
-        assert!(paths.contains_key("/repos"));
-        assert!(paths.contains_key("/repos/{owner}/{repo}/policy"));
-        assert!(paths.contains_key("/repos/{owner}/{repo}/commits/{sha}/status"));
-        assert!(paths.contains_key("/users/{id}/role"));
-        assert!(paths.contains_key("/pipelines"));
-        assert!(paths.contains_key("/runners"));
-        assert!(paths.contains_key("/artifacts"));
-        assert!(paths.contains_key("/review-runs"));
-        assert!(paths.contains_key("/review-runs/{id}"));
-        assert!(paths.contains_key("/review-runs/{id}/findings"));
+        assert!(paths.contains_key("/api/repos"));
+        assert!(paths.contains_key("/api/repos/{owner}/{repo}/policy"));
+        assert!(paths.contains_key("/api/repos/{owner}/{repo}/commits/{sha}/status"));
+        assert!(paths.contains_key("/api/users/{id}/role"));
+        assert!(paths.contains_key("/api/pipelines"));
+        assert!(paths.contains_key("/api/runners"));
+        assert!(paths.contains_key("/api/artifacts"));
+        assert!(paths.contains_key("/api/review-runs"));
+        assert!(paths.contains_key("/api/review-runs/{id}"));
+        assert!(paths.contains_key("/api/review-runs/{id}/findings"));
     }
 
     #[test]
@@ -257,6 +257,6 @@ mod tests {
         // /health must exist
         assert!(paths.contains_key("/health"));
         // /pipelines must exist
-        assert!(paths.contains_key("/pipelines"));
+        assert!(paths.contains_key("/api/pipelines"));
     }
 }
