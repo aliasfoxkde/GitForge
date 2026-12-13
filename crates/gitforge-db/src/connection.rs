@@ -257,6 +257,45 @@ async fn execute_tolerating_duplicate(pool: &SqlitePool, statement: &'static str
     }
 }
 
+/// How many times a pool connect may be attempted before the failure is
+/// reported. One retry is enough for the case this exists for: a cold
+/// WAL-mode SQLite file whose creation (fsync-heavy) outruns the pool's
+/// acquire timeout on a loaded host.
+const CONNECT_ATTEMPTS: usize = 3;
+
+/// Pause between connect attempts.
+const CONNECT_RETRY_DELAY: Duration = Duration::from_secs(2);
+
+/// Open the pool, retrying a timed-out connect.
+///
+/// The acquire timeout bounds *one* attempt, and it is deliberately short
+/// (see [`Pool::new`]): a starved waiter must fail fast. That bound also
+/// governs the very first connection, and creating a fresh WAL database
+/// under host load can outrun it — the CI test job failed that way on
+/// 2026-12-13 (`pool timed out while waiting for an open connection` in
+/// `gitforge-cli`'s admin bootstrap, on a loaded CI host). Retrying the
+/// connect keeps the fail-fast property for every caller that already
+/// holds a pool — checkouts still time out at the caller's bound — while
+/// giving a cold start the second chance it needs.
+async fn connect_with_retry<F, Fut>(mut connect: F) -> std::result::Result<SqlitePool, sqlx::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<SqlitePool, sqlx::Error>>,
+{
+    let mut attempt = 1;
+    loop {
+        match connect().await {
+            Ok(pool) => return Ok(pool),
+            Err(sqlx::Error::PoolTimedOut) if attempt < CONNECT_ATTEMPTS => {
+                tracing::warn!(attempt, "pool connect timed out; retrying the connect");
+                tokio::time::sleep(CONNECT_RETRY_DELAY).await;
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 impl Pool {
     /// Create a new connection pool from a database URL or file path
     pub async fn new(database_url: &str) -> Result<Self> {
@@ -308,23 +347,25 @@ impl Pool {
             .busy_timeout(Duration::from_secs(30))
             .foreign_keys(true);
 
-        let pool = SqlitePoolOptions::new()
-            .max_connections(5)
-            // A starved waiter must fail fast, not hang its caller: with
-            // no acquire timeout, a scheduler refresh that cannot get a
-            // connection blocks its whole loop, jobs sit `queued` with no
-            // executor, and the wedge is silent until an operator restarts
-            // the unit (measured 2026-10-25: ~1 h of `pool timed out`
-            // warnings with zero job containers). The default 10 s bounds
-            // one wait to well under the callers' own retry periods, so a
-            // starved cycle degrades to visible errors that the retry paths
-            // absorb instead of a dead scheduler; a caller that needs a
-            // different bound passes it to `new_with_acquire_timeout`.
-            .acquire_timeout(acquire_timeout)
-            .before_acquire(|conn, _meta| heal_poisoned_connection(conn))
-            .connect_with(options)
-            .await
-            .map_err(|e| Error::database(format!("failed to connect to database: {e}")))?;
+        let pool = connect_with_retry(|| {
+            SqlitePoolOptions::new()
+                .max_connections(5)
+                // A starved waiter must fail fast, not hang its caller: with
+                // no acquire timeout, a scheduler refresh that cannot get a
+                // connection blocks its whole loop, jobs sit `queued` with no
+                // executor, and the wedge is silent until an operator restarts
+                // the unit (measured 2026-10-25: ~1 h of `pool timed out`
+                // warnings with zero job containers). The default 10 s bounds
+                // one wait to well under the callers' own retry periods, so a
+                // starved cycle degrades to visible errors that the retry paths
+                // absorb instead of a dead scheduler; a caller that needs a
+                // different bound passes it to `new_with_acquire_timeout`.
+                .acquire_timeout(acquire_timeout)
+                .before_acquire(|conn, _meta| heal_poisoned_connection(conn))
+                .connect_with(options.clone())
+        })
+        .await
+        .map_err(|e| Error::database(format!("failed to connect to database: {e}")))?;
 
         Ok(Self { pool })
     }
@@ -1195,6 +1236,47 @@ impl Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn connect_with_retry_retries_a_timed_out_connect() {
+        // A cold WAL create under load can outrun the acquire timeout; the
+        // connect is retried instead of failing the caller.
+        let attempts = AtomicUsize::new(0);
+        let pool = SqlitePoolOptions::new()
+            .connect_with(SqliteConnectOptions::from_str("sqlite::memory:").unwrap())
+            .await
+            .unwrap();
+        let result = connect_with_retry(|| {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            let pool = pool.clone();
+            async move {
+                if attempt < CONNECT_ATTEMPTS {
+                    Err(sqlx::Error::PoolTimedOut)
+                } else {
+                    Ok(pool)
+                }
+            }
+        })
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(attempts.load(Ordering::SeqCst), CONNECT_ATTEMPTS);
+    }
+
+    #[tokio::test]
+    async fn connect_with_retry_does_not_retry_other_failures() {
+        // Only a timeout is worth a second attempt: every other error is a
+        // verdict about the URL or the file, and retrying it just delays
+        // the report.
+        let attempts = AtomicUsize::new(0);
+        let result: std::result::Result<SqlitePool, sqlx::Error> = connect_with_retry(|| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            async { Err(sqlx::Error::RowNotFound) }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
 
     #[tokio::test]
     async fn test_memory_pool_creation() {

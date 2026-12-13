@@ -819,6 +819,14 @@ impl CiEngine {
         if let Some(job_state) = state.jobs.get_mut(&job_id) {
             job_state.timeout()?;
         }
+        // Everything downstream of a timeout can never run: the dependency
+        // it waits for will not succeed, so `ready_jobs` will never offer
+        // it. Leaving those descendants pending keeps the run from ever
+        // reaching a terminal state — the workspace is never freed and the
+        // pipeline sits "running" forever. A failure and an infrastructure
+        // failure both cancel them for exactly this reason, so a timeout
+        // does the same.
+        self.cancel_descendants(&mut state, job_id);
         state.settle_status();
         Ok(())
     }
@@ -1292,6 +1300,68 @@ mod tests {
             .fail_job(ready[0], 1, "build exploded".to_string())
             .await
             .unwrap();
+
+        let state = engine.state().await;
+        assert_eq!(state.status, PipelineStatus::Failed);
+        assert!(state.finished_at.is_some());
+        assert_eq!(state.jobs.len(), 3);
+        for job in state.jobs.values() {
+            assert!(
+                job.is_terminal(),
+                "job {:?} left non-terminal",
+                job.status()
+            );
+        }
+    }
+
+    /// A timed-out job must cascade exactly like a failure: the timed-out
+    /// job's descendants can never be scheduled, so leaving them pending
+    /// holds the engine and workspace open forever. The watchdog reaps
+    /// timed-out rows and drives the engine mirror with this path, so a
+    /// missing cascade here wedges the whole run.
+    #[tokio::test]
+    async fn test_engine_timeout_cancels_descendants() {
+        let event = PipelineTriggerEvent::new(
+            PipelineId::new(),
+            RepoId::new(),
+            "abc123".to_string(),
+            TriggerType::Push,
+        );
+
+        // build -> test -> deploy: timing out build must cancel test and
+        // deploy, so the run can reach a terminal state.
+        let mut chain = make_pipeline();
+        chain.jobs.push(JobDefinition {
+            name: "deploy".to_string(),
+            image: "rust:latest".to_string(),
+            needs: vec!["test".to_string()],
+            env: HashMap::new(),
+            steps: vec![StepDefinition {
+                name: "deploy".to_string(),
+                run: "echo deploy".to_string(),
+                env: None,
+                working_directory: None,
+                condition: None,
+            }],
+            timeout: None,
+            skip_if: None,
+            volumes: Vec::new(),
+            cache: None,
+            lane: Default::default(),
+            retry: None,
+            fault: None,
+            runs_on: Vec::new(),
+        });
+
+        let engine = CiEngine::new(event, chain).await.unwrap();
+        engine.start().await.unwrap();
+
+        let ready = engine.ready_jobs().await;
+        assert_eq!(ready.len(), 1);
+        let runner_id = gitforge_common::RunnerId::new();
+        engine.assign_job(ready[0], runner_id).await.unwrap();
+        engine.start_job(ready[0]).await.unwrap();
+        engine.timeout_job(ready[0]).await.unwrap();
 
         let state = engine.state().await;
         assert_eq!(state.status, PipelineStatus::Failed);

@@ -4405,7 +4405,7 @@ mod tests {
         // runner satisfies every job.
         let mut definition = JobDefinition {
             name: "fmt".to_string(),
-            image: "dsc-ci-rust:18".to_string(),
+            image: "dsc-ci-rust:19".to_string(),
             needs: vec![],
             env: HashMap::new(),
             steps: vec![StepDefinition {
@@ -4444,7 +4444,7 @@ mod tests {
         // gate the enqueue path enforces.
         let definition = JobDefinition {
             name: "fmt".to_string(),
-            image: "dsc-ci-rust:18".to_string(),
+            image: "dsc-ci-rust:19".to_string(),
             needs: vec![],
             env: HashMap::new(),
             steps: vec![StepDefinition {
