@@ -330,11 +330,17 @@ pub struct SchedulerState {
     /// In-memory mirror of each queued job's last deferral reason (#338),
     /// served by queue status between durable writes.
     pub deferred_reasons: HashMap<JobId, String>,
-    /// Runners whose execution of a job ended in `infrastructure_failure`.
-    /// The assigner refuses to place a requeued attempt back on one of these
-    /// runners, and the entry is removed when the job completes for real.
-    /// Bounded by MAX_INFRASTRUCTURE_RETRIES distinct runners per job.
-    pub infrastructure_failed_runners: HashMap<JobId, std::collections::HashSet<RunnerId>>,
+    /// Runners whose execution of a job ended in `infrastructure_failure`,
+    /// with the ban timestamp. The assigner refuses to place a requeued
+    /// attempt back on a banned runner while the ban is fresh
+    /// (INFRASTRUCTURE_BAN_COOLDOWN); expired bans no longer block, so a
+    /// single-runner fleet cannot stall a job forever. Entries are removed
+    /// when the job completes for real.
+    pub infrastructure_failed_runners: HashMap<JobId, HashMap<RunnerId, Instant>>,
+    /// Total infrastructure_failure attempts per job (across all runners).
+    /// Grades the attempt terminal once MAX_INFRASTRUCTURE_RETRIES is hit,
+    /// bounding retries even when the fleet has a single runner.
+    pub infrastructure_attempts: HashMap<JobId, usize>,
     /// Short-lived runner cooldown after a local storage lease conflict.
     /// This prevents immediate assign/defer churn; physical host/device
     /// identity is still required for fleet-wide placement decisions.
@@ -389,6 +395,13 @@ pub const DEFAULT_JOB_TIMEOUT_SECS: u64 = 300;
 /// host; beyond that the failure is almost certainly the job's contract,
 /// not the fleet's.
 pub const MAX_INFRASTRUCTURE_RETRIES: usize = 3;
+
+/// How long an `infrastructure_failure` ban on a runner persists for one job.
+/// The ban exists to steer a retry onto a *different* runner; when the fleet
+/// has only one eligible runner the ban must expire, otherwise the job is
+/// deferred forever (GF-queue: a single-runner fleet stalled a `check` job
+/// for hours after a transient Docker outage).
+pub const INFRASTRUCTURE_BAN_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// Return the scheduler resource class for Cargo compilation work. A runner
 /// admits one such job at a time to bound aggregate compiler I/O and avoid
@@ -450,6 +463,7 @@ impl SchedulerState {
             deferred_reasons: HashMap::new(),
             storage_lease_blocked_runners: HashMap::new(),
             infrastructure_failed_runners: HashMap::new(),
+            infrastructure_attempts: HashMap::new(),
         }
     }
 
@@ -2055,7 +2069,11 @@ impl Scheduler {
                     if state
                         .infrastructure_failed_runners
                         .get(&job_id)
-                        .is_some_and(|failed| failed.contains(&runner.id))
+                        .is_some_and(|failed| {
+                            failed.get(&runner.id).is_some_and(|banned_at| {
+                                banned_at.elapsed() < INFRASTRUCTURE_BAN_COOLDOWN
+                            })
+                        })
                     {
                         infrastructure_retry_blocked = true;
                         runner.capacity = 0;
@@ -2913,9 +2931,9 @@ impl Scheduler {
             let exhausted = {
                 let state = self.state.read().await;
                 state
-                    .infrastructure_failed_runners
+                    .infrastructure_attempts
                     .get(&job_id)
-                    .is_some_and(|failed| failed.len() >= MAX_INFRASTRUCTURE_RETRIES)
+                    .is_some_and(|&attempts| attempts >= MAX_INFRASTRUCTURE_RETRIES)
             };
             if !exhausted {
                 return self
@@ -3020,7 +3038,8 @@ impl Scheduler {
             .infrastructure_failed_runners
             .entry(job_id)
             .or_default()
-            .insert(runner_id);
+            .insert(runner_id, Instant::now());
+        *state.infrastructure_attempts.entry(job_id).or_default() += 1;
         state.job_assignments.remove(&job_id);
         state.assigned_jobs.remove(&job_id);
         state.job_leases.remove(&job_id);
@@ -3033,7 +3052,7 @@ impl Scheduler {
         tracing::info!(
             %job_id,
             %runner_id,
-            attempt = state.infrastructure_failed_runners.get(&job_id).map_or(0, HashSet::len),
+            attempt = state.infrastructure_attempts.get(&job_id).copied().unwrap_or(0),
             "requeued job after infrastructure failure on a different runner"
         );
         Ok(())
@@ -3145,6 +3164,7 @@ impl Scheduler {
         state.assigned_jobs.remove(&job_id);
         state.job_leases.remove(&job_id);
         state.infrastructure_failed_runners.remove(&job_id);
+        state.infrastructure_attempts.remove(&job_id);
         state.job_assigned_at.remove(&job_id);
         if let Some((runner_id, pipeline_run_id, _repo_id)) = assignment {
             let _ = self.event_tx.send(SchedulerEvent::JobCompleted {
@@ -6526,18 +6546,15 @@ mod tests {
         assert_eq!(row.status, "assigned", "the retry re-leases the job");
 
         // The failed attempt left an infrastructure_failure receipt.
-        let attempts: Vec<_> = {
+        let banned: Vec<_> = {
             let state = scheduler.state.read().await;
             state
                 .infrastructure_failed_runners
                 .get(&job_id)
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .collect()
+                .map_or_default(|m| m.keys().copied().collect())
         };
         assert_eq!(
-            attempts,
+            banned,
             vec![first_runner],
             "exactly the failed runner is banned for this job"
         );
@@ -6566,13 +6583,9 @@ mod tests {
         // Fill the failure ledger to the budget.
         {
             let mut state = scheduler.state.write().await;
-            let failed = state
-                .infrastructure_failed_runners
-                .entry(job_id)
-                .or_default();
-            for _ in 0..MAX_INFRASTRUCTURE_RETRIES {
-                failed.insert(RunnerId::new());
-            }
+            state
+                .infrastructure_attempts
+                .insert(job_id, MAX_INFRASTRUCTURE_RETRIES);
         }
 
         let runner = make_runner(RunnerId::new(), "last-straw", "online", 1);
