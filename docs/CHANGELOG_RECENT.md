@@ -4,6 +4,33 @@ All notable changes to GitForge will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Durable runner admission control**: pause requeues unstarted assignments
+  and fences new durable assignments and starts. Running jobs remain untouched
+  and must drain before host maintenance.
+- **Pipeline triggers can name the refs they build** (`trigger_refs`): every
+  pushed ref used to create a run, so pushing an `archive/*` branch spent the
+  primary branch's build slot on code nobody was waiting for — on 2026-12-11
+  four archive pushes created four runs, three of which failed at `clippy`
+  and deferred `master`'s own `clippy` with
+  `deferred_reason=resource_class_conflict`. A pipeline may now declare the
+  refs whose pushes trigger it; the check happens at trigger time, after the
+  committed definition is authoritative and before any run row exists, so a
+  filtered push costs no build slot and leaves no run behind. The patterns
+  are matched against the full ref name (`refs/heads/master`), with `*` as the
+  only wildcard; an absent or empty list means "no filter", so declaring the
+  key can never silence a pipeline by accident. A binary that predates the
+  field refuses a committed definition that carries it, so the key may only
+  be committed to a repository after the new binary is deployed.
+
+### Changed
+
+- **Bearer token lifetime increased to seven days**: direct API clients get
+  a longer interval between refreshes, while the revocable, rotating refresh
+  credential retains its 30-day sliding window. The CLI login message now
+  reports the lifetime in seconds, hours, and days.
+
 ### Fixed
 
 - **The release channel's busy gate counts the store, not the container
@@ -510,7 +537,7 @@ tag-only; v0.6.3–v0.6.5 bundles were never GitHub-released).
   `redundant_closure_for_method_calls`, `ignored_unit_patterns`)
   promoted to `deny` in `[workspace.lints.clippy]`; all nineteen
   workspace members opt in
-- Master plan (`docs/planning/MASTER_PLAN_2026-09-20.md`): phased
+- Master plan (`docs/MASTER_PLAN_2026-09-20.md`): phased
   roadmap with a findings ledger built from a live instance
   validation, plus the deployment procedure captured from the running
   stack
@@ -526,7 +553,7 @@ tag-only; v0.6.3–v0.6.5 bundles were never GitHub-released).
 - `docs/CONTRIBUTING.md` rewritten for the Rust workspace; API.md,
   RUNBOOK, ARCHITECTURE, and DEPLOYMENT corrected against the real
   code; superseded planning docs carry banners
-- Code-smell audit recorded in `docs/audits/CODE_SMELLS_2026-09-20.md`
+- Code-smell audit recorded in `docs/CODE_SMELLS_2026-09-20.md`
   (130 non-test unwrap sites surveyed with verdicts; 548 pedantic
   findings inventoried with a campaign plan)
 

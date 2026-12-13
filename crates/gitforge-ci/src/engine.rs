@@ -4,11 +4,9 @@ use crate::dag::{DagBuilder, JobGraph};
 use crate::pipeline::{PipelineDefinition, PipelineTriggerEvent};
 use crate::state::JobStateMachine;
 use gitforge_common::{JobId, JobStatus, PipelineRunId, PipelineStatus, RepoId, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tokio::process::Command;
 use tokio::sync::RwLock;
-use tokio::time::{timeout, Duration};
 
 /// CI Engine state
 #[derive(Debug, Clone)]
@@ -154,7 +152,7 @@ fn validate_job_images_with(
         .collect();
     for job in &pipeline.jobs {
         let image = job.image.trim();
-        let pinned = image.contains('@');
+        let pinned = validate_digest_format(image);
         let ok_registry = allowed.iter().any(|prefix| {
             image == *prefix
                 || image.starts_with(&format!("{prefix}/"))
@@ -172,6 +170,26 @@ fn validate_job_images_with(
     Ok(())
 }
 
+/// Validate that an image string uses a proper digest reference.
+///
+/// Accepts `registry/image@sha256:<hex>` and `registry/image@sha256:<hex>`
+/// formats. Rejects non-hex digests like `@latest`, `@not-a-digest`,
+/// or `@sha256:0123xyz` (must be valid hex).
+fn validate_digest_format(image: &str) -> bool {
+    if let Some(at_pos) = image.rfind('@') {
+        let digest = &image[at_pos + 1..];
+        // Must start with sha256: prefix and contain only hex chars
+        if let Some(hex_part) = digest.strip_prefix("sha256:") {
+            !hex_part.is_empty()
+                && hex_part.len() >= 8
+                && hex_part.chars().all(|c| c.is_ascii_hexdigit())
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+}
 /// Extract the `CI_CHANGE_*` variables a completed job published.
 ///
 /// The `detect-changes` job prints its classification as `KEY=value` lines on
@@ -209,52 +227,212 @@ pub fn extract_change_env(result_json: &str) -> HashMap<String, String> {
     env
 }
 
-/// Evaluate a `skip_if` condition expression using the CI_CHANGE_* environment
-/// variables written by the `detect-changes` job. Returns `Ok(false)` if the
-/// job should be skipped, `Ok(true)` if it should run, or an error if the
-/// expression could not be evaluated. A `None` expression always runs.
-pub async fn eval_skip_if(skip_if: &Option<String>, env: &HashMap<String, String>) -> Result<bool> {
+/// Evaluate a `skip_if` condition expression in pure Rust.
+///
+/// Supported expressions use a minimal syntax for comparing change
+/// statistics reported by the `detect-changes` job. Only safe built-in
+/// functions are allowed — no shell execution, no environment variable
+/// interpolation, no command substitution.
+///
+/// Recognised functions:
+///
+/// * `files_changed()` — count of changed files
+/// * `path_changed("path")` — number of changed paths matching the given
+///   path (exact match, or a directory prefix such as "src/" matching
+///   "src/engine.rs"). Requires the detect-changes job to publish
+///   `CI_CHANGE_PATHS`; without it the expression fails closed.
+///
+/// Comparison operators: `==`, `!=`, `>`, `<`, `>=`, `<=`
+/// Boolean operators: `&&`, `||`, `!`
+///
+/// Returns `Ok(false)` if the job should be skipped, `Ok(true)` if it
+/// should run, or an error if the expression is malformed.
+/// A `None` expression always runs (`Ok(true)`).
+pub fn eval_skip_if(skip_if: &Option<String>, env: &HashMap<String, String>) -> Result<bool> {
     let Some(expr) = skip_if else {
         return Ok(true); // No condition means always run
     };
-    // The environment is delivered through Command::envs below - never
-    // interpolated into the script text. A receipt-controlled value that
-    // reached the script as `export KEY=value` could execute arbitrary
-    // shell (via ;, backticks, or $() in the value).
-    let combined_env = format!("set -e; {expr}");
-    // Timeout: 10s max to prevent a malicious expression from stalling the engine
-    let result = timeout(
-        Duration::from_secs(10),
-        Command::new("bash")
-            .arg("-c")
-            .arg(&combined_env)
-            .envs(env.iter())
-            // CI_CHANGE_FILE_COUNT is always defined for expressions, even
-            // when the detect-changes job did not report it.
-            .env(
-                "CI_CHANGE_FILE_COUNT",
-                env.get("CI_CHANGE_FILE_COUNT").map_or("0", String::as_str),
-            )
-            .output(),
-    )
-    .await;
-    match result {
-        Ok(Ok(output)) => {
-            let exit_ok = output.status.success();
-            if !exit_ok {
-                tracing::info!(
-                    "skip_if condition '{expr}' evaluated to false (exit {}); skipping job",
-                    output.status.code().unwrap_or(-1)
-                );
+
+    let files_changed = env
+        .get("CI_CHANGE_FILE_COUNT")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+
+    // Reject dangerous characters before any parsing.
+    if has_disallowed_chars(expr) {
+        return Err(gitforge_common::Error::invalid_input(
+            "skip_if expression contains disallowed characters",
+        ));
+    }
+
+    evaluate_expr(expr, files_changed, env)
+}
+
+fn has_disallowed_chars(s: &str) -> bool {
+    // Double quotes are allowed: they delimit quoted path arguments to
+    // `path_changed("...")` and are inert in this pure parser. Shell-active
+    // characters remain rejected — the expression is never interpolated.
+    s.contains([';', '`', '$', '\\', '\''])
+}
+
+fn evaluate_expr(expr: &str, files_changed: u64, env: &HashMap<String, String>) -> Result<bool> {
+    let expr = expr.trim();
+
+    // Strip outer parentheses: (a && b) -> a && b
+    if expr.starts_with('(') {
+        let depth = expr.chars().try_fold(0usize, |d, c| {
+            if c == '(' {
+                Some(d + 1)
+            } else if c == ')' {
+                if d == 0 {
+                    return None;
+                }
+                Some(d - 1)
+            } else {
+                None
             }
-            Ok(exit_ok)
+        });
+        if depth == Some(0) {
+            // Strip outer parens and recurse.
+            let inner = &expr[1..expr.len() - 1];
+            return evaluate_expr(inner, files_changed, env);
         }
-        Ok(Err(e)) => Err(gitforge_common::Error::invalid_input(format!(
-            "skip_if expression '{expr}' failed to execute: {e}"
-        ))),
-        Err(_) => Err(gitforge_common::Error::invalid_input(format!(
-            "skip_if expression '{expr}' timed out after 10 seconds"
-        ))),
+    }
+
+    // Negation: !expr (also strips outer parens from inner expression)
+    if let Some(inner) = expr.strip_prefix('!') {
+        let trimmed = inner.trim();
+        // Count parens in the stripped expression. If first char is '(' and there's an
+        // unmatched ')', strip the outer pareens: !(a == b) -> a == b
+        let paren_ok = trimmed.starts_with('(') && trimmed.ends_with(')');
+        if paren_ok {
+            let mut depth = 0usize;
+            let mut end = trimmed.len();
+            for (i, c) in trimmed.chars().enumerate() {
+                if c == '(' {
+                    depth += 1;
+                } else if c == ')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = i;
+                        break;
+                    }
+                }
+            }
+            if depth == 0 && end > 0 && end == trimmed.len() - 1 {
+                return evaluate_expr(trimmed[1..end].trim(), files_changed, env).map(|b| !b);
+            }
+        }
+        return evaluate_expr(trimmed, files_changed, env).map(|b| !b);
+    }
+
+    // Boolean operators (short-circuit): a && b, a || b
+    if let Some(result) = eval_boolean(expr, files_changed, env) {
+        return Ok(result);
+    }
+
+    // Comparison: func OP value
+    for op in ["==", "!=", ">=", "<=", ">", "<"] {
+        if let Some(pos) = expr.find(op) {
+            let left = &expr[..pos].trim();
+            let right = &expr[pos + op.len()..].trim();
+
+            // Parse right side as number.
+            let right_val = right.parse::<i64>().map_err(|_| {
+                gitforge_common::Error::invalid_input(format!(
+                    "skip_if: right side of '{op}' must be numeric, got '{right}'"
+                ))
+            })?;
+
+            // Evaluate left side as a function call returning i64.
+            let left_val = eval_func(left, files_changed, env)?;
+
+            return Ok(match op {
+                "==" => left_val == right_val,
+                "!=" => left_val != right_val,
+                ">=" => left_val >= right_val,
+                "<=" => left_val <= right_val,
+                ">" => left_val > right_val,
+                "<" => left_val < right_val,
+                _ => unreachable!(),
+            });
+        }
+    }
+
+    // Bare function call: func() → true if result > 0
+    if expr.contains('(') {
+        let val = eval_func(expr, files_changed, env)?;
+        return Ok(val > 0);
+    }
+
+    Err(gitforge_common::Error::invalid_input(format!(
+        "skip_if: unrecognised expression '{expr}'"
+    )))
+}
+
+fn eval_boolean(expr: &str, files_changed: u64, env: &HashMap<String, String>) -> Option<bool> {
+    // && has higher precedence than ||.
+    if let Some(pos) = expr.rfind("||") {
+        let left = expr[..pos].trim();
+        let right = expr[pos + 2..].trim();
+        let left_result = evaluate_expr(left, files_changed, env).ok()?;
+        if left_result {
+            return Some(true);
+        }
+        return evaluate_expr(right, files_changed, env).ok();
+    }
+
+    if let Some(pos) = expr.rfind("&&") {
+        let left = expr[..pos].trim();
+        let right = expr[pos + 2..].trim();
+        let left_result = evaluate_expr(left, files_changed, env).ok()?;
+        if !left_result {
+            return Some(false);
+        }
+        return evaluate_expr(right, files_changed, env).ok();
+    }
+
+    None
+}
+
+fn eval_func(s: &str, files_changed: u64, env: &HashMap<String, String>) -> Result<i64> {
+    let s = s.trim();
+    match s {
+        "files_changed()" => Ok(files_changed as i64),
+        "path_changed()" => Err(gitforge_common::Error::invalid_input(
+            "path_changed requires a path argument: path_changed(\"Cargo.toml\")",
+        )),
+        _ => {
+            let Some(inner) = s
+                .strip_prefix("path_changed(\"")
+                .and_then(|rest| rest.strip_suffix("\")"))
+            else {
+                return Err(gitforge_common::Error::invalid_input(format!(
+                    "skip_if: unknown function '{s}', only files_changed() and path_changed(\"path\") allowed"
+                )));
+            };
+            if inner.is_empty() || inner.contains('"') {
+                return Err(gitforge_common::Error::invalid_input(
+                    "path_changed argument must be a non-empty quoted path",
+                ));
+            }
+            // Fail closed: no CI_CHANGE_PATHS means no change data, so the
+            // check cannot be evaluated. Silently returning the file count
+            // (the old behavior) would skip jobs on the wrong basis.
+            let Some(paths) = env.get("CI_CHANGE_PATHS") else {
+                return Err(gitforge_common::Error::invalid_input(format!(
+                    "path_changed(\"{inner}\") requires CI_CHANGE_PATHS from detect-changes"
+                )));
+            };
+            let pattern = inner.trim_end_matches('/');
+            let matched = paths
+                .split([',', '\n', ';'])
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .filter(|p| *p == pattern || p.starts_with(&format!("{pattern}/")))
+                .count();
+            Ok(matched as i64)
+        }
     }
 }
 
@@ -278,17 +456,21 @@ pub enum FenceAction {
     Succeed,
 }
 
-/// Compare the engine's running jobs against the scheduler's terminal job
-/// statuses and return the (job, action) pairs required to converge.
+/// Compute the fence actions for jobs whose scheduler rows have already
+/// reached a terminal state but whose in-memory mirror has not yet
+/// observed the durable row.
 ///
-/// Only `Running` engine jobs are considered: a job the engine already
-/// finished must not be re-judged from a stale scheduler row, and
-/// queued/assigned jobs legitimately have non-terminal scheduler rows.
+/// Only `Running` and `Assigned` engine jobs are considered: a job the
+/// engine already finished must not be re-judged from a stale scheduler
+/// row, and queued jobs legitimately have non-terminal scheduler rows.
+/// `Assigned` jobs on dead runners need to be fenced to avoid leaving
+/// them stranded non-terminal forever.
 ///
-/// Every terminal durable status maps to an action, `succeeded` included:
-/// an unmapped direction is a run the watchdog can never settle (a durable
-/// `succeeded` under a `Running` mirror previously fell through `_ => None`,
-/// leaving the run wedged non-terminal forever — run bccaa1be).
+/// Every terminal durable status maps to an action, `succeeded`
+/// included: an unmapped direction is a run the watchdog can never
+/// settle (a durable `succeeded` under a `Running` mirror previously
+/// fell through `_ => None`, leaving the run wedged non-terminal
+/// forever — run bccaa1be).
 pub fn fence_actions(
     state: &CiEngineState,
     db_status: &HashMap<JobId, String>,
@@ -296,7 +478,9 @@ pub fn fence_actions(
     state
         .jobs
         .iter()
-        .filter(|(_, job_state)| job_state.status() == JobStatus::Running)
+        .filter(|(_, job_state)| {
+            job_state.status() == JobStatus::Running || job_state.status() == JobStatus::Assigned
+        })
         .filter_map(
             |(job_id, _)| match db_status.get(job_id).map(String::as_str) {
                 Some("failed") => Some((*job_id, FenceAction::Fail)),
@@ -333,6 +517,7 @@ impl CiEngine {
     /// The normal trigger path generates a fresh id; the restart-recovery
     /// path passes the durable run's id so completion reports and scheduler
     /// rows keep routing to the rebuilt engine.
+    #[tracing::instrument(skip_all, fields(run_id = %run_id))]
     pub async fn new_with_run_id(
         event: PipelineTriggerEvent,
         pipeline: PipelineDefinition,
@@ -459,6 +644,7 @@ impl CiEngine {
     }
 
     /// Start the pipeline run
+    #[tracing::instrument(skip(self))]
     pub async fn start(&self) -> Result<()> {
         let mut state = self.state.write().await;
         state.status = PipelineStatus::Running;
@@ -547,8 +733,7 @@ impl CiEngine {
                     continue;
                 }
                 // Evaluate skip_if condition using pipeline_env from detect-changes
-                let should_run =
-                    eval_skip_if(&node.definition.skip_if, &state.pipeline_env).await?;
+                let should_run = eval_skip_if(&node.definition.skip_if, &state.pipeline_env)?;
                 if !should_run {
                     // Condition evaluated to false — mark skipped instead of queued
                     if let Some(job_state) = state.jobs.get_mut(&node.id) {
@@ -634,9 +819,23 @@ impl CiEngine {
         if let Some(job_state) = state.jobs.get_mut(&job_id) {
             job_state.timeout()?;
         }
+        state.settle_status();
+        Ok(())
+    }
+
+    /// Mark a job as infrastructure failure — the container backend failed,
+    /// not the commit (R6.3).
+    ///
+    /// Like `fail_job`, cancels descendants so the run can reach a terminal
+    /// state. The distinction lives in the durable row and the in-memory
+    /// mirror; callers that need to surface the difference should inspect
+    /// `CiEngineState`.
+    pub async fn fail_infrastructure_job(&self, job_id: JobId, exit_code: i32) -> Result<()> {
+        let mut state = self.state.write().await;
+        if let Some(job_state) = state.jobs.get_mut(&job_id) {
+            job_state.fail_infrastructure(exit_code)?;
+        }
         self.cancel_descendants(&mut state, job_id);
-        // Same reasoning as `fail_job`: wait for all jobs to finish
-        // before declaring the pipeline failed.
         state.settle_status();
         Ok(())
     }
@@ -647,20 +846,33 @@ impl CiEngine {
     /// forever — never failed, never finalized, workspace never freed.
     /// Unrelated branches of the DAG are untouched and still run.
     fn cancel_descendants(&self, state: &mut CiEngineState, failed: JobId) {
-        let mut doomed: Vec<JobId> = Vec::new();
+        // Use the children index for O(n) traversal instead of scanning
+        // all nodes (O(n²) before). A HashSet ensures each job is visited
+        // exactly once.
+        let mut visited = HashSet::new();
+        let mut doomed = Vec::new();
         let mut frontier = vec![failed];
+
         while let Some(id) = frontier.pop() {
-            for node in &self.graph.nodes {
-                if node.dependencies.contains(&id) && !doomed.contains(&node.id) {
-                    doomed.push(node.id);
-                    frontier.push(node.id);
+            if !visited.insert(id) {
+                continue;
+            }
+            if let Some(children) = self.graph.children.get(&id) {
+                for &child_id in children {
+                    if !visited.contains(&child_id) {
+                        doomed.push(child_id);
+                        frontier.push(child_id);
+                    }
                 }
             }
         }
+
         for id in doomed {
             if let Some(job_state) = state.jobs.get_mut(&id) {
                 if !job_state.is_terminal() {
-                    job_state.cancel().ok();
+                    if let Err(e) = job_state.cancel() {
+                        tracing::warn!(%e, %id, "cancel error during cleanup");
+                    }
                 }
             }
         }
@@ -699,7 +911,9 @@ impl CiEngine {
 
         for job_state in state.jobs.values_mut() {
             if !job_state.is_terminal() {
-                job_state.cancel().ok();
+                if let Err(e) = job_state.cancel() {
+                    tracing::warn!(%e, "cancel error during pipeline cancel");
+                }
             }
         }
 
@@ -762,18 +976,20 @@ mod tests {
                 condition: None,
             }],
             timeout: None,
-            retry: None,
             skip_if: None,
             volumes: Vec::new(),
             cache: None,
             lane: Default::default(),
+            retry: None,
             fault: None,
+            runs_on: Vec::new(),
         }
     }
 
     #[test]
     fn test_image_allowlist_unset_permits_anything() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "p".to_string(),
             version: "1".to_string(),
             trigger_on: vec![TriggerType::Push],
@@ -786,11 +1002,12 @@ mod tests {
     #[test]
     fn test_image_allowlist_refuses_non_allowlisted_registry() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "p".to_string(),
             version: "1".to_string(),
             trigger_on: vec![TriggerType::Push],
             environment: HashMap::new(),
-            jobs: vec![job_with_image("j", "evil.example/img@sha256:0123")],
+            jobs: vec![job_with_image("j", "evil.example/img@sha256:01234567")],
         };
         let error =
             validate_job_images_with(&pipeline, PipelineRunId::new(), Some("localhost:5001"))
@@ -801,6 +1018,7 @@ mod tests {
     #[test]
     fn test_image_allowlist_refuses_unpinned_reference() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "p".to_string(),
             version: "1".to_string(),
             trigger_on: vec![TriggerType::Push],
@@ -816,6 +1034,7 @@ mod tests {
     #[test]
     fn test_image_allowlist_accepts_digest_pinned_allowlisted() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "p".to_string(),
             version: "1".to_string(),
             trigger_on: vec![TriggerType::Push],
@@ -836,11 +1055,12 @@ mod tests {
         // A registry "5001" must not match "localhost:50010/..." — prefix
         // matching extends only at '/' or ':' after the full prefix.
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "p".to_string(),
             version: "1".to_string(),
             trigger_on: vec![TriggerType::Push],
             environment: HashMap::new(),
-            jobs: vec![job_with_image("j", "localhost:50010/evil@sha256:0123")],
+            jobs: vec![job_with_image("j", "localhost:50010/evil@sha256:01234567")],
         };
         assert!(
             validate_job_images_with(&pipeline, PipelineRunId::new(), Some("localhost:5001"))
@@ -851,6 +1071,7 @@ mod tests {
 
     fn make_pipeline() -> PipelineDefinition {
         PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![TriggerType::Push],
@@ -869,12 +1090,13 @@ mod tests {
                         condition: None,
                     }],
                     timeout: None,
-                    retry: None,
                     skip_if: None,
                     volumes: Vec::new(),
                     cache: None,
                     lane: Default::default(),
+                    retry: None,
                     fault: None,
+                    runs_on: Vec::new(),
                 },
                 JobDefinition {
                     name: "test".to_string(),
@@ -889,12 +1111,13 @@ mod tests {
                         condition: None,
                     }],
                     timeout: None,
-                    retry: None,
                     skip_if: None,
                     volumes: Vec::new(),
                     cache: None,
                     lane: Default::default(),
+                    retry: None,
                     fault: None,
+                    runs_on: Vec::new(),
                 },
             ],
         }
@@ -916,14 +1139,16 @@ mod tests {
                 condition: None,
             }],
             timeout: None,
-            retry: None,
             skip_if: None,
             volumes: Vec::new(),
             cache: None,
             lane: Default::default(),
+            retry: None,
             fault: None,
+            runs_on: Vec::new(),
         };
         PipelineDefinition {
+            trigger_refs: None,
             name: "test-parallel".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![TriggerType::Push],
@@ -1046,12 +1271,13 @@ mod tests {
                 condition: None,
             }],
             timeout: None,
-            retry: None,
             skip_if: None,
             volumes: Vec::new(),
             cache: None,
             lane: Default::default(),
+            retry: None,
             fault: None,
+            runs_on: Vec::new(),
         });
 
         let engine = CiEngine::new(event, chain).await.unwrap();
@@ -1106,12 +1332,13 @@ mod tests {
                 condition: None,
             }],
             timeout: None,
-            retry: None,
             skip_if: None,
             volumes: Vec::new(),
             cache: None,
             lane: Default::default(),
+            retry: None,
             fault: None,
+            runs_on: Vec::new(),
         });
 
         let engine = CiEngine::new(event, chain).await.unwrap();
@@ -1445,6 +1672,52 @@ mod tests {
         assert!(rebuilt.state().await.jobs[&test_id].is_terminal());
     }
 
+    // A job that was running when the control plane died comes back as
+    // `Running`. The completion consumer replays the dispatch transitions
+    // before applying the runner's outcome, so the replay has to be legal
+    // from `Running` and the outcome has to land: before the fix the
+    // replay failed the `Running -> Assigned` transition and the runner's
+    // completion report was dropped from the mirror entirely.
+    #[tokio::test]
+    async fn test_completion_replay_lands_on_a_restored_running_job() {
+        let pipeline = make_pipeline();
+        let build_id = JobId::new();
+        let test_id = JobId::new();
+        let started = chrono::Utc::now() - chrono::Duration::seconds(45);
+        let rows = vec![
+            (build_id, "build".to_string(), JobStatus::Succeeded, None),
+            (
+                test_id,
+                "test".to_string(),
+                JobStatus::Running,
+                Some(started),
+            ),
+        ];
+        let rebuilt = CiEngine::rebuild(
+            PipelineRunId::new(),
+            PipelineId::new(),
+            RepoId::new(),
+            pipeline,
+            &rows,
+        )
+        .await
+        .unwrap();
+
+        // The completion consumer's replay, then the outcome.
+        let runner_id = gitforge_common::RunnerId::new();
+        rebuilt.assign_job(test_id, runner_id).await.unwrap();
+        rebuilt.start_job(test_id).await.unwrap();
+        rebuilt.succeed_job(test_id, 0).await.unwrap();
+
+        let state = rebuilt.state().await;
+        assert_eq!(state.jobs[&test_id].status(), JobStatus::Succeeded);
+        assert_eq!(
+            state.jobs[&test_id].started_at(),
+            Some(started),
+            "the durable start time survives the replay"
+        );
+    }
+
     // A name with no durable row (a pre-durable-planning run that died
     // before enqueueing its tail) keeps its fresh id and starts at Pending;
     // it must be releasable once its grafted dependencies are terminal.
@@ -1491,6 +1764,7 @@ mod tests {
             condition: None,
         };
         PipelineDefinition {
+            trigger_refs: None,
             name: "gated".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![TriggerType::Push],
@@ -1503,12 +1777,13 @@ mod tests {
                     env: HashMap::new(),
                     steps: vec![step("detect")],
                     timeout: None,
-                    retry: None,
                     skip_if: None,
                     volumes: Vec::new(),
                     cache: None,
                     lane: Default::default(),
+                    retry: None,
                     fault: None,
+                    runs_on: Vec::new(),
                 },
                 JobDefinition {
                     name: "clippy".to_string(),
@@ -1517,12 +1792,13 @@ mod tests {
                     env: HashMap::new(),
                     steps: vec![step("lint")],
                     timeout: None,
-                    retry: None,
                     skip_if,
                     volumes: Vec::new(),
                     cache: None,
                     lane: Default::default(),
+                    retry: None,
                     fault: None,
+                    runs_on: Vec::new(),
                 },
             ],
         }
@@ -1584,45 +1860,131 @@ mod tests {
     /// A receipt-controlled `CI_CHANGE_*` value must reach the expression
     /// as a value, never as shell code. The detect-changes job is job
     /// output; interpolating it into the script text would let a value
-    /// like `1; touch /tmp/pwned` execute in the CI service.
-    #[tokio::test]
-    async fn a_change_env_value_cannot_execute_as_shell_code() {
-        let marker = std::env::temp_dir().join("gitforge-skipif-injection-regression");
-        let _ = std::fs::remove_file(&marker);
-        let receipt = serde_json::json!({
-            "step_results": [{
-                "stdout": format!(
-                    "CI_CHANGE_INCLUDE_CODE=1; touch {}\n",
-                    marker.display()
-                )
-            }]
-        })
-        .to_string();
-        let env = extract_change_env(&receipt);
-        let expr = Some(r#"[[ "$CI_CHANGE_INCLUDE_CODE" == "1" ]]"#.to_string());
-        let should_run = eval_skip_if(&expr, &env).await.unwrap();
-        assert!(
-            !marker.exists(),
-            "the receipt value executed as shell code in the CI service"
-        );
-        // The value is still readable as a variable: delivered inertly,
-        // not silently dropped.
-        assert!(!should_run, "the expression must see the literal value");
-        let _ = std::fs::remove_file(&marker);
-    }
-
-    /// `CI_CHANGE_FILE_COUNT` is always defined for expressions, even when
-    /// the detect-changes job reported nothing.
-    #[tokio::test]
-    async fn a_change_file_count_is_always_defined() {
+    /// `eval_skip_if` must reject expressions with dangerous characters.
+    /// The old bash-based implementation could execute shell injection
+    /// if the expression contained `$()`, backticks, or semicolons.
+    #[test]
+    fn eval_skip_if_rejects_shell_injection() {
         let env = HashMap::new();
-        let expr = Some(r#"[[ "$CI_CHANGE_FILE_COUNT" == "0" ]]"#.to_string());
-        assert!(eval_skip_if(&expr, &env).await.unwrap());
+        // Shell-style [[ ]] syntax should be rejected by the new evaluator
+        let expr = Some(r#"[[ files_changed() > 0 ]]"#.to_string());
+        let result = eval_skip_if(&expr, &env);
+        assert!(result.is_err(), "should reject [[ ]] syntax");
     }
 
-    /// The defect this guards: an unmerged receipt leaves the expression
-    /// environment empty, every condition evaluates false, and the engine
-    /// prunes the gate that should have run.
+    /// `eval_skip_if` with new Rust syntax.
+    #[test]
+    fn eval_skip_if_new_syntax_files_changed() {
+        let mut env = HashMap::new();
+        env.insert("CI_CHANGE_FILE_COUNT".to_string(), "3".to_string());
+        let expr = Some("files_changed() > 0".to_string());
+        assert!(eval_skip_if(&expr, &env).unwrap());
+
+        let expr = Some("files_changed() > 5".to_string());
+        assert!(!eval_skip_if(&expr, &env).unwrap());
+
+        let expr = Some("files_changed() == 3".to_string());
+        assert!(eval_skip_if(&expr, &env).unwrap());
+
+        let expr = Some("files_changed() >= 3".to_string());
+        assert!(eval_skip_if(&expr, &env).unwrap());
+
+        let expr = Some("files_changed() != 0".to_string());
+        assert!(eval_skip_if(&expr, &env).unwrap());
+    }
+
+    /// Boolean operators work correctly.
+    #[test]
+    fn eval_skip_if_boolean_operators() {
+        let mut env = HashMap::new();
+        env.insert("CI_CHANGE_FILE_COUNT".to_string(), "3".to_string());
+
+        let expr = Some("files_changed() > 1 && files_changed() < 5".to_string());
+        assert!(eval_skip_if(&expr, &env).unwrap());
+
+        let expr = Some("files_changed() > 5 || files_changed() < 5".to_string());
+        assert!(eval_skip_if(&expr, &env).unwrap());
+
+        let expr = Some("!(files_changed() == 0)".to_string());
+        assert!(eval_skip_if(&expr, &env).unwrap());
+
+        let expr = Some("!files_changed() > 0".to_string());
+        assert!(!eval_skip_if(&expr, &env).unwrap());
+    }
+
+    /// Disallowed characters are rejected.
+    #[test]
+    fn eval_skip_if_rejects_disallowed_chars() {
+        let env = HashMap::new();
+        let expr = Some(r#"$(touch /tmp/pwned)"#.to_string());
+        assert!(eval_skip_if(&expr, &env).is_err());
+
+        let expr = Some("files_changed(); touch /tmp/pwned".to_string());
+        assert!(eval_skip_if(&expr, &env).is_err());
+
+        let expr = Some(r#"`echo hi`"#.to_string());
+        assert!(eval_skip_if(&expr, &env).is_err());
+    }
+
+    /// No expression means always run.
+    /// path_changed evaluates against CI_CHANGE_PATHS: exact and
+    /// directory-prefix matches succeed, non-matches do not.
+    #[test]
+    fn eval_skip_if_path_changed_matches_exact_and_prefix() {
+        let mut env = HashMap::new();
+        env.insert(
+            "CI_CHANGE_PATHS".to_string(),
+            "Cargo.toml,src/engine.rs,docs/README.md".to_string(),
+        );
+
+        let expr = Some(r#"path_changed("Cargo.toml") > 0"#.to_string());
+        assert!(eval_skip_if(&expr, &env).unwrap());
+
+        let expr = Some(r#"path_changed("src/") > 0"#.to_string());
+        assert!(eval_skip_if(&expr, &env).unwrap());
+
+        let expr = Some(r#"path_changed("crates/") > 0"#.to_string());
+        assert!(!eval_skip_if(&expr, &env).unwrap());
+
+        // Number of matching paths: src/ matches both src/engine.rs and src/lib.rs
+        let mut env2 = HashMap::new();
+        env2.insert(
+            "CI_CHANGE_PATHS".to_string(),
+            "src/engine.rs,src/lib.rs,Cargo.toml".to_string(),
+        );
+        let expr = Some(r#"path_changed("src/") == 2"#.to_string());
+        assert!(eval_skip_if(&expr, &env2).unwrap());
+    }
+
+    /// Without CI_CHANGE_PATHS the check fails closed — an error, never a
+    /// silent file-count fallback.
+    #[test]
+    fn eval_skip_if_path_changed_fails_closed_without_paths() {
+        let env = HashMap::new();
+        let expr = Some(r#"path_changed("Cargo.toml") > 0"#.to_string());
+        let result = eval_skip_if(&expr, &env);
+        assert!(result.is_err());
+        let msg = result.unwrap_err().to_string();
+        assert!(msg.contains("CI_CHANGE_PATHS"), "got: {msg}");
+    }
+
+    /// path_changed with no argument is an argument error, not a count.
+    #[test]
+    fn eval_skip_if_path_changed_requires_argument() {
+        let mut env = HashMap::new();
+        env.insert("CI_CHANGE_FILE_COUNT".to_string(), "3".to_string());
+        let expr = Some("path_changed() > 0".to_string());
+        let result = eval_skip_if(&expr, &env);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn eval_skip_if_none_always_runs() {
+        let env = HashMap::new();
+        let expr: Option<String> = None;
+        assert!(eval_skip_if(&expr, &env).unwrap());
+    }
+
     #[tokio::test]
     async fn merged_change_env_keeps_the_gated_job_running() {
         let event = PipelineTriggerEvent::new(
@@ -1631,9 +1993,7 @@ mod tests {
             "abc123".to_string(),
             TriggerType::Push,
         );
-        let pipeline = make_gated_pipeline(Some(
-            r#"[[ "$CI_CHANGE_INCLUDE_CODE" == "1" ]]"#.to_string(),
-        ));
+        let pipeline = make_gated_pipeline(Some(r#"files_changed() > 0"#.to_string()));
         let engine = CiEngine::new(event, pipeline).await.unwrap();
         engine.start().await.unwrap();
 
@@ -1646,7 +2006,7 @@ mod tests {
         engine.start_job(detect).await.unwrap();
 
         let receipt = serde_json::json!({
-            "step_results": [{"stdout": "CI_CHANGE_INCLUDE_CODE=1\n"}]
+            "step_results": [{"stdout": "CI_CHANGE_FILE_COUNT=1\nCI_CHANGE_INCLUDE_CODE=1\n"}]
         })
         .to_string();
         engine
@@ -1670,9 +2030,7 @@ mod tests {
             "abc123".to_string(),
             TriggerType::Push,
         );
-        let pipeline = make_gated_pipeline(Some(
-            r#"[[ "$CI_CHANGE_INCLUDE_CODE" == "1" ]]"#.to_string(),
-        ));
+        let pipeline = make_gated_pipeline(Some(r#"files_changed() > 0"#.to_string()));
         let engine = CiEngine::new(event, pipeline).await.unwrap();
         engine.start().await.unwrap();
 

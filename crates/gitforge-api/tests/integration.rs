@@ -109,6 +109,7 @@ async fn webhook_fixture(
 
 fn webhook_definition(job: JobDefinition) -> serde_json::Value {
     serde_json::to_value(PipelineDefinition {
+        trigger_refs: None,
         name: "webhook-pipeline".to_string(),
         version: "1.0".to_string(),
         trigger_on: vec![TriggerType::Push],
@@ -138,6 +139,7 @@ fn webhook_job(needs: Vec<String>, timeout: Option<&str>) -> JobDefinition {
         cache: None,
         lane: Default::default(),
         fault: None,
+        runs_on: Vec::new(),
     }
 }
 
@@ -1339,7 +1341,13 @@ async fn test_api_runner_registration_adopts_existing_name() {
         .generate_token(user.id, "runner-admin", "admin")
         .unwrap();
 
-    let body = r#"{"name":"stable-api-runner","type":"docker","capacity":2}"#;
+    let body = serde_json::json!({
+        "name": "stable-api-runner",
+        "type": "docker",
+        "capacity": 2,
+        "capabilities": [gitforge_common::HOST_STORAGE_LEASE_CAPABILITY]
+    })
+    .to_string();
     let first = app
         .clone()
         .oneshot(
@@ -1348,7 +1356,7 @@ async fn test_api_runner_registration_adopts_existing_name() {
                 .uri("/api/runners")
                 .header("content-type", "application/json")
                 .header("Authorization", "Bearer integration-registration")
-                .body(Body::from(body))
+                .body(Body::from(body.clone()))
                 .unwrap(),
         )
         .await
@@ -2105,6 +2113,7 @@ async fn test_api_webhook_trigger_success() {
     // Create a pipeline first with the same typed contract that the webhook
     // deserializes from persisted configuration.
     let pipeline_definition = PipelineDefinition {
+        trigger_refs: None,
         name: "test-pipeline".to_string(),
         version: "1.0".to_string(),
         trigger_on: vec![TriggerType::Push],
@@ -2128,6 +2137,7 @@ async fn test_api_webhook_trigger_success() {
             cache: None,
             lane: Default::default(),
             fault: None,
+            runs_on: Vec::new(),
         }],
     };
     let pipeline = gitforge_db::models::Pipeline {
@@ -2185,7 +2195,9 @@ async fn test_api_webhook_trigger_concurrent_duplicate_is_idempotent() {
     let config = webhook_definition(webhook_job(vec![], Some("30s")));
     let (app, pipeline_id, repo_id, token) = webhook_fixture(config).await;
     let uri = format!("/api/webhook/trigger/{pipeline_id}");
-    let body = format!(r#"{{"repo_id":"{repo_id}","commit_hash":"same-sha","branch":"main"}}"#);
+    let body = format!(
+        r#"{{"repo_id":"{repo_id}","commit_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","branch":"main"}}"#
+    );
 
     let request = || {
         Request::builder()
@@ -3185,4 +3197,62 @@ async fn test_review_findings_are_ordered_deterministic_and_bounded() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn test_api_runner_registration_stores_workload_labels() {
+    let pool = Pool::memory().await.unwrap();
+    pool.migrate().await.unwrap();
+
+    let user = gitforge_db::models::User::new(
+        "label-admin".to_string(),
+        "label-admin@example.com".to_string(),
+        "hash".to_string(),
+    );
+    gitforge_db::queries::UserQueries::create(&pool, &user)
+        .await
+        .unwrap();
+    gitforge_db::queries::UserQueries::set_role(&pool, user.id, "admin")
+        .await
+        .unwrap();
+
+    let server = ApiServer::with_registration_token(
+        "test-secret",
+        pool.clone(),
+        Some(std::sync::Arc::new("integration-labels".to_string())),
+    );
+    let app = server.into_router();
+
+    let body = serde_json::json!({
+        "name": "labelled-api-runner",
+        "type": "docker",
+        "capacity": 2,
+        "capabilities": [gitforge_common::HOST_STORAGE_LEASE_CAPABILITY],
+        "labels": ["gpu", "arm64"]
+    })
+    .to_string();
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/runners")
+                .header("content-type", "application/json")
+                .header("Authorization", "Bearer integration-labels")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    // The advertised labels are durable: the scheduler matches a job's
+    // `runs_on` requirements against them.
+    let runners = gitforge_db::queries::RunnerQueries::list(&pool)
+        .await
+        .unwrap();
+    let runner = runners
+        .iter()
+        .find(|runner| runner.name == "labelled-api-runner")
+        .expect("the registered runner");
+    assert_eq!(runner.labels, vec!["gpu".to_string(), "arm64".to_string()]);
 }

@@ -25,7 +25,7 @@ pub struct LoginRequest {
 /// The refresh fields are optional so the response stays backward
 /// compatible: an older client ignores them, and a login whose refresh
 /// row could not be persisted degrades to the pre-refresh behavior
-/// (24-hour JWT only) instead of failing the whole login.
+/// (access-token only) instead of failing the whole login.
 #[derive(Debug, Serialize)]
 pub struct LoginResponse {
     pub token: String,
@@ -98,12 +98,27 @@ pub async fn login(
     Extension(auth): Extension<Arc<ApiAuth>>,
     Json(req): Json<LoginRequest>,
 ) -> impl IntoResponse {
+    // Lockout gate: reject before we even hit the database. Remaining
+    // lockout is reported so a caller can back off honestly.
+    if let Some(remaining) = auth.lockout_remaining(&req.username) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "error": "account_locked",
+                "message": "Too many failed attempts. Try again later.",
+                "retry_after_secs": remaining,
+            })),
+        )
+            .into_response();
+    }
+
     // Look up user by username
     match UserQueries::get_by_username(&pool, &req.username).await {
         Ok(Some(user)) => {
             // Verify password
             match gitforge_common::password::verify_password(&req.password, &user.password_hash) {
                 Ok(true) => {
+                    auth.record_login_success(&req.username);
                     // Generate a token with the persisted least-privilege
                     // role. Old databases are migrated with `developer`.
                     let role = UserQueries::get_role(&pool, user.id)
@@ -140,7 +155,10 @@ pub async fn login(
                     }
                 }
                 Ok(false) => {
-                    // Invalid password
+                    // Invalid password: account exists, so this failure is
+                    // budgeted. Unknown usernames are not recorded — the
+                    // transport-level rate limiter bounds the spray.
+                    auth.record_login_failure(&req.username);
                     (
                         StatusCode::UNAUTHORIZED,
                         Json(serde_json::json!({
@@ -514,7 +532,8 @@ mod tests {
         let body = body_json(response).await;
         let rotated = body["refresh_token"].as_str().unwrap().to_string();
         assert_ne!(rotated, credential, "rotation must mint a new credential");
-        assert!(body["refresh_expires_in"].is_i64());
+        assert_eq!(body["expires_in"].as_i64(), Some(ACCESS_TTL_SECS));
+        assert_eq!(body["refresh_expires_in"].as_i64(), Some(REFRESH_TTL_SECS));
         assert!(!body["token"].as_str().unwrap().is_empty());
 
         // Replaying the just-rotated credential fails closed.

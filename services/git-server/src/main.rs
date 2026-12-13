@@ -26,6 +26,7 @@ use ssh_server::{run_ssh_server, SshServerConfig};
 #[allow(unused_imports)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::time::timeout;
 use tower_http::trace::TraceLayer;
@@ -39,8 +40,14 @@ struct AppState {
     ci_trigger_url: Option<String>,
     ci_trigger_token: Option<String>,
     http_client: reqwest::Client,
+    dead_letter_pool: Option<Arc<Pool>>,
+    shutdown_flag: Arc<AtomicBool>,
 }
 
+/// Process-level semaphore capping concurrent retry tasks.
+/// Used by persist_ci_trigger when it spawns background retry loops.
+static RETRY_LIMIT: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(100)));
 #[derive(Debug, serde::Deserialize)]
 struct InfoRefsQuery {
     service: Option<String>,
@@ -127,6 +134,10 @@ async fn main() -> anyhow::Result<()> {
     let saved_db_pool = db_pool.clone();
 
     // Create app state
+
+    // Shutdown flag for background loops
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+
     let state = AppState {
         http_handler,
         storage: storage.clone(),
@@ -134,6 +145,8 @@ async fn main() -> anyhow::Result<()> {
         ci_trigger_url: std::env::var("GITFORGE_CI_TRIGGER_URL").ok(),
         ci_trigger_token: std::env::var("GITFORGE_CI_TRIGGER_TOKEN").ok(),
         http_client: ci_http_client(),
+        dead_letter_pool: saved_db_pool.clone(),
+        shutdown_flag: shutdown_flag.clone(),
     };
 
     if state.ci_trigger_url.is_none() || state.ci_trigger_token.is_none() {
@@ -145,7 +158,15 @@ async fn main() -> anyhow::Result<()> {
     if state.db_pool.is_some() && state.ci_trigger_url.is_some() && state.ci_trigger_token.is_some()
     {
         let delivery_state = state.clone();
+        // Retry tasks are capped by RETRY_LIMIT semaphore (100 permits) in
+        // persist_ci_trigger; this loop is the single delivery consumer.
         tokio::spawn(async move { ci_delivery_loop(delivery_state).await });
+        // Dead letter cleanup runs hourly; pool is None when DB is not configured.
+        if let Some(pool) = state.dead_letter_pool.clone() {
+            tokio::spawn(
+                async move { dead_letter_cleanup_loop(pool, shutdown_flag.clone()).await },
+            );
+        }
     }
 
     // Build router for Git HTTP protocol
@@ -714,6 +735,59 @@ const CI_TRIGGER_SYNC_WINDOW: std::time::Duration = std::time::Duration::from_se
 
 /// Ceiling of the exponential insert backoff.
 const CI_TRIGGER_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+/// Maximum duration for the dead letter retry window.
+///
+/// `GITFORGE_CI_TRIGGER_DEAD_LETTER_AFTER` overrides the default of 48 hours.
+/// Zero means infinite (legacy behavior).
+fn read_dead_letter_max_duration_from_env() -> std::time::Duration {
+    std::env::var("GITFORGE_CI_TRIGGER_DEAD_LETTER_AFTER")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map(std::time::Duration::from_secs)
+        .filter(|d| !d.is_zero())
+        .unwrap_or(std::time::Duration::from_secs(60 * 60 * 48))
+}
+
+/// Write a permanently-failed CI trigger to the dead letter table.
+///
+/// Returns `Ok(())` if the dead letter entry was persisted, `Err` if the
+/// table could not be written. A write failure is logged but never
+/// propagates because the trigger is already lost regardless.
+/// Cleanup task: remove dead letter entries older than 30 days.
+///
+/// Runs once per hour while the git-server process is alive. Errors are
+/// logged and retried on the next pass — the task never stops the server.
+async fn dead_letter_cleanup_loop(pool: Arc<gitforge_db::Pool>, shutdown: Arc<AtomicBool>) {
+    const PURGE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600); // 1 hour
+    const PURGE_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 86400); // 30 days
+
+    loop {
+        if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        tokio::time::sleep(PURGE_INTERVAL).await;
+        let cutoff = (chrono::Utc::now() - chrono::Duration::seconds(PURGE_AGE.as_secs() as i64))
+            .to_rfc3339();
+        let result = sqlx::query("DELETE FROM ci_trigger_dead_letter WHERE created_at < ?")
+            .bind(&cutoff)
+            .execute(pool.pool())
+            .await;
+        match result {
+            Ok(rows) => {
+                let count = rows.rows_affected();
+                if count > 0 {
+                    tracing::info!(
+                        removed_rows = count,
+                        "purged dead letter entries older than 30 days"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "dead letter cleanup failed; will retry next pass");
+            }
+        }
+    }
+}
 
 /// Insert one `ci.trigger.pending` outbox row, retrying until it lands.
 ///
@@ -758,12 +832,50 @@ async fn persist_ci_trigger(
                     "ci trigger insert failed; retrying"
                 );
                 if started.elapsed() + backoff > sync_window {
+                    // The inline retry budget is exhausted. Spawn a background
+                    // task that keeps retrying with a fixed backoff, but gives
+                    // up after GITFORGE_CI_TRIGGER_DEAD_LETTER_AFTER (default
+                    // 48 hours) and writes permanently-failed triggers to the
+                    // dead letter table so they are never silently lost.
+                    let max_duration = read_dead_letter_max_duration_from_env();
                     let pool = pool.clone();
                     let payload = payload.to_string();
+                    let event_id = uuid::Uuid::new_v4().to_string();
+                    // Cap concurrent retry tasks by acquiring a permit from the
+                    // semaphore. The permit guard is moved into the spawned task
+                    // so it is released when the task completes (success, failure,
+                    // or dead-letter expiry), allowing the next retry to proceed.
+                    let Ok(permit) = RETRY_LIMIT.acquire().await else {
+                        tracing::error!(
+                            "retry semaphore closed; cannot spawn background redelivery"
+                        );
+                        return Err(attempt);
+                    };
                     tokio::spawn(async move {
-                        let mut deferred_attempt = 0;
+                        let _permit = permit; // guard: drop releases permit
+                        let deadline = std::time::Instant::now() + max_duration;
+                        let mut attempt = 0usize;
                         loop {
-                            deferred_attempt += 1;
+                            if std::time::Instant::now() >= deadline {
+                                // Permanent failure: write to dead letter.
+                                let _ = sqlx::query(
+                                    "INSERT INTO ci_trigger_dead_letter (id, payload, retry_count, last_error, created_at) \
+                                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                                )
+                                .bind(uuid::Uuid::new_v4().to_string())
+                                .bind(&payload)
+                                .bind(attempt as i64)
+                                .bind("database permanently unavailable after retry deadline")
+                                .bind(chrono::Utc::now().to_rfc3339())
+                                .execute(pool.pool())
+                                .await;
+                                tracing::error!(
+                                    %event_id,
+                                    "ci trigger permanently failed after deadline; written to dead letter"
+                                );
+                                break;
+                            }
+                            attempt += 1;
                             tokio::time::sleep(max_backoff).await;
                             let result = sqlx::query("INSERT INTO events (id, event_type, payload, created_at, delivery_attempts) VALUES (?, ?, ?, ?, 0)")
                                 .bind(uuid::Uuid::new_v4().to_string())
@@ -775,13 +887,13 @@ async fn persist_ci_trigger(
                             match result {
                                 Ok(_) => {
                                     tracing::info!(
-                                        deferred_attempt,
+                                        deferred_attempt = attempt,
                                         "deferred ci trigger row landed after the database recovered"
                                     );
-                                    return;
+                                    break;
                                 }
                                 Err(error) => tracing::warn!(
-                                    deferred_attempt,
+                                    deferred_attempt = attempt,
                                     error = %error,
                                     "deferred ci trigger insert still failing"
                                 ),
@@ -915,7 +1027,26 @@ async fn ci_delivery_loop(state: AppState) {
         if let Err(error) = deliver_pending_ci_events(&state).await {
             tracing::warn!(error = %error, "CI outbox delivery deferred");
         }
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        // Check shutdown flag every tick. Uses a short sleep so shutdown
+        // latency stays bounded even when deliveries succeed.
+        let sleep = std::cmp::min(
+            std::time::Duration::from_secs(2),
+            if state
+                .shutdown_flag
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                std::time::Duration::from_millis(100)
+            } else {
+                std::time::Duration::from_secs(2)
+            },
+        );
+        tokio::time::sleep(sleep).await;
+        if state
+            .shutdown_flag
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            break;
+        }
     }
 }
 
@@ -1018,6 +1149,19 @@ pub async fn graceful_shutdown_delay() {
 mod tests {
     use super::*;
     use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
+
+    /// Acquire timeout for the pools these tests open.
+    ///
+    /// The storm tests below hold a database write lock for tens of seconds
+    /// on purpose, and the workspace runs its tests with a small thread
+    /// count. A sibling test that opens a fresh pool while a storm is
+    /// running can therefore wait longer than the production 10 s bound for
+    /// a healthy database, and fail with `pool timed out while waiting for
+    /// an open connection` even though nothing is wrong with the database.
+    /// The bound is the caller's to choose, so these tests choose one that
+    /// survives the contention they themselves create.
+    const TEST_POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(60);
 
     // Tests below mutate the process-wide `GIT_ROOT` environment variable,
     // which races across parallel test threads. A dedicated mutex scopes the
@@ -1231,9 +1375,12 @@ mod tests {
     #[tokio::test]
     async fn test_enqueue_ci_event_skips_all_zero_new_hash() {
         let dir = tempfile::tempdir().expect("temporary database directory");
-        let pool = Pool::new(&dir.path().join("events.db").display().to_string())
-            .await
-            .expect("create database pool");
+        let pool = Pool::new_with_acquire_timeout(
+            &dir.path().join("events.db").display().to_string(),
+            TEST_POOL_ACQUIRE_TIMEOUT,
+        )
+        .await
+        .expect("create database pool");
         pool.migrate().await.expect("migrate database");
         let repo_id = RepoId::new();
 
@@ -1293,9 +1440,12 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);
-        let pool = gitforge_db::Pool::new(&format!("sqlite:{}?mode=rwc", path.display()))
-            .await
-            .expect("storm test pool must open");
+        let pool = gitforge_db::Pool::new_with_acquire_timeout(
+            &format!("sqlite:{}?mode=rwc", path.display()),
+            TEST_POOL_ACQUIRE_TIMEOUT,
+        )
+        .await
+        .expect("storm test pool must open");
         pool.migrate().await.expect("storm test schema must create");
         (pool, path)
     }

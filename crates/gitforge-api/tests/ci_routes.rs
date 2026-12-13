@@ -134,7 +134,7 @@ async fn request_json(
     let response = app
         .oneshot(
             builder
-                .body(Body::from(body.map(|v| v.to_string()).unwrap_or_default()))
+                .body(Body::from(body.map_or_default(|v| v.to_string())))
                 .unwrap(),
         )
         .await
@@ -705,6 +705,7 @@ async fn job_and_run_routes_reject_malformed_ids() {
 /// way `.gitforge-ci.yaml` ingestion stores it.
 fn entry_job_definition() -> Value {
     serde_json::to_value(PipelineDefinition {
+        trigger_refs: None,
         name: "webhook-replay-pipeline".to_string(),
         version: "1.0".to_string(),
         trigger_on: vec![TriggerType::Push],
@@ -728,6 +729,7 @@ fn entry_job_definition() -> Value {
             cache: None,
             lane: Default::default(),
             fault: None,
+            runs_on: Vec::new(),
         }],
     })
     .unwrap()

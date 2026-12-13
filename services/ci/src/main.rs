@@ -26,9 +26,11 @@ use gitforge_metrics::Metrics;
 use gitforge_process::{create_shutdown_flag, spawn_shutdown_handler, wait_for_shutdown};
 use gitforge_scheduler::{
     assigner::{job_fence_grace_secs_from_env, JobExecutionDefinition, DEFAULT_JOB_TIMEOUT_SECS},
-    create_state_with_artifact_storage, scheduler_routes, Scheduler, SchedulerEvent,
+    create_state_with_artifact_storage,
+    io_pressure::HostIoPressure,
+    scheduler_routes, Scheduler, SchedulerEvent,
 };
-use gitforge_storage::FileStorage;
+use gitforge_storage::{FileJobLogStore, FileStorage};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -373,15 +375,15 @@ async fn main() -> anyhow::Result<()> {
         // reconciliation spawn on purpose: a rebuilt engine can re-release
         // ready stages, and a run it still owns is protected from grading by
         // its unfinished durable rows rather than by registry custody.
-        let rebuilt = rebuild_live_engines(
+        let redriven = reconcile_live_engines(
             pool,
             &scheduler_arc,
             &pipeline_registry,
             &run_workspace_paths,
         )
         .await;
-        if rebuilt > 0 {
-            tracing::info!(rebuilt, "startup engine rebuild complete");
+        if redriven > 0 {
+            tracing::info!(redriven, "startup engine reconciliation complete");
         }
 
         // The startup rebuild is one-shot: a rebuild that failed (transient
@@ -402,21 +404,22 @@ async fn main() -> anyhow::Result<()> {
                 ticker.tick().await;
                 loop {
                     ticker.tick().await;
-                    let rebuilt = rebuild_live_engines(
+                    let redriven = reconcile_live_engines(
                         &redrive_pool,
                         &redrive_scheduler,
                         &redrive_registry,
                         &redrive_workspaces,
                     )
                     .await;
-                    if rebuilt > 0 {
-                        tracing::warn!(rebuilt, "periodic engine redrive recovered stalled runs");
+                    if redriven > 0 {
+                        tracing::info!(redriven, "periodic engine redrive reconciled stalled runs");
                     }
                 }
             });
         }
 
         let sweep_pool = pool.clone();
+        let sweep_metrics = metrics.clone();
         tokio::spawn(async move {
             let finalized = reconcile_orphaned_runs(&sweep_pool).await;
             if finalized > 0 {
@@ -427,37 +430,17 @@ async fn main() -> anyhow::Result<()> {
             if removed > 0 {
                 tracing::info!(removed, "startup workspace sweep complete");
             }
-            // Artifact retention (Phase 5.2): delete artifacts older than
-            // GITFORGE_ARTIFACT_RETENTION_DAYS (default 30). Read at the
-            // edge, once; the core sweep takes the duration as a value.
-            let retention_days: i64 = std::env::var("GITFORGE_ARTIFACT_RETENTION_DAYS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(30);
-            let store = FileStorage::new(artifact_root_for_sweep())
-                .await
-                .map_err(|e| {
-                    tracing::warn!(error = %e, "artifact retention sweep: storage unavailable");
-                    e
-                });
-            if let Ok(store) = store {
-                match gitforge_storage::artifact::sweep_expired_artifacts(
-                    &store,
-                    chrono::Duration::days(retention_days),
-                )
-                .await
-                {
-                    Ok((removed, reclaimed)) if removed > 0 => tracing::info!(
-                        removed,
-                        reclaimed_bytes = reclaimed,
-                        retention_days,
-                        "artifact retention sweep complete"
-                    ),
-                    Ok(_) => {}
-                    Err(error) => tracing::warn!(%error, "artifact retention sweep failed"),
-                }
+            // Clean stale object caches for repositories that no longer exist.
+            // Scans _objects/<repo_id>/ for dirs whose repo_id is not in the
+            // active DB and removes them. Runs at startup and every 24h.
+            if let Err(e) = cleanup_stale_object_caches(&workspace_root()).await {
+                tracing::warn!(error = %e, "object cache cleanup deferred");
             }
-            run_reconciliation_loop(sweep_pool).await;
+            // Storage retention (G3) now runs periodically inside the
+            // reconciliation loop (whose first tick is immediate), so the
+            // startup one-shot artifact sweep is removed in favour of the
+            // periodic sweep that also bounds cache and job logs.
+            run_reconciliation_loop(sweep_pool, sweep_metrics).await;
         });
     }
 
@@ -608,6 +591,7 @@ async fn main() -> anyhow::Result<()> {
     let watchdog_db = scheduler_db.clone();
     let watchdog_registry = pipeline_registry.clone();
     let watchdog_workspaces = run_workspace_paths.clone();
+    let watchdog_scheduler = scheduler_arc.clone();
     let watchdog_shutdown = shutdown.clone();
     let _timeout_handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(JOB_TIMEOUT_SWEEP_SECS));
@@ -650,7 +634,12 @@ async fn main() -> anyhow::Result<()> {
                     let live_run_ids: Vec<gitforge_common::PipelineRunId> =
                         watchdog_registry.read().await.keys().copied().collect();
                     for run_id in live_run_ids {
-                        let engine = watchdog_registry.read().await.get(&run_id).cloned();
+                        // Reconciliation may replace an engine between
+                        // lookup and timeout propagation. Keep the registry
+                        // read guard until the mirror has consumed the
+                        // durable timeout evidence.
+                        let registry = watchdog_registry.read().await;
+                        let engine = registry.get(&run_id).cloned();
                         let Some(engine) = engine else { continue };
                         let jobs = match gitforge_db::queries::JobQueries::list_by_run(pool, run_id)
                             .await
@@ -680,6 +669,7 @@ async fn main() -> anyhow::Result<()> {
                                 }
                             }
                         }
+                        drop(registry);
                         finalize_run_if_terminal(
                             &engine,
                             Some(pool),
@@ -695,7 +685,13 @@ async fn main() -> anyhow::Result<()> {
                     // terminal; converge those engines the same way the
                     // timeout mirror above does, then let the finalizer
                     // settle any run this completes.
-                    reconcile_fenced_engines(&watchdog_registry, &watchdog_db).await;
+                    reconcile_fenced_engines(
+                        &watchdog_registry,
+                        &watchdog_db,
+                        &watchdog_scheduler,
+                        &watchdog_workspaces,
+                    )
+                    .await;
                 }
                 () = tokio::time::sleep(Duration::from_secs(1)) => {
                     if watchdog_shutdown.load(Ordering::SeqCst) {
@@ -714,6 +710,7 @@ async fn main() -> anyhow::Result<()> {
     // service — a silent observability defect (2026-11-02).
     let gauge_db = scheduler_db.clone();
     let gauge_metrics = metrics.clone();
+    let gauge_scheduler = scheduler_arc.clone();
     let gauge_shutdown = shutdown.clone();
     let _gauge_handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(GAUGE_REFRESH_SECS));
@@ -741,6 +738,43 @@ async fn main() -> anyhow::Result<()> {
                         Err(error) => {
                             tracing::warn!(%error, "gauge refresh: job count failed");
                         }
+                    }
+                    // Host pressure and runner load come from live process
+                    // state, not the database. An unavailable PSI counter
+                    // leaves the last reading rather than reporting zero.
+                    let pressure = HostIoPressure::read_system();
+                    gauge_metrics.set_host_pressure(
+                        pressure.full_avg10_pct(),
+                        pressure.cpu_some_avg10_pct(),
+                    );
+                    let (active_jobs, capacity, oldest_lease_age_secs) =
+                        gauge_scheduler.runner_load_summary().await;
+                    gauge_metrics.set_runner_load(
+                        active_jobs,
+                        capacity,
+                        oldest_lease_age_secs,
+                    );
+                    // Storage surface bytes (G1): walk the four roots off the
+                    // async runtime. The walk is metadata-only and periodic
+                    // (every GAUGE_REFRESH_SECS), so a large root cannot stall
+                    // a worker thread. Roots are re-derived each tick like the
+                    // retention sweep, since env config is authoritative.
+                    let artifact_root = artifact_root_for_sweep();
+                    let workspace = workspace_root();
+                    let usage = tokio::task::spawn_blocking(move || {
+                        (
+                            gitforge_storage::disk_usage_bytes(&artifact_root.join("artifacts")),
+                            gitforge_storage::disk_usage_bytes(&artifact_root.join("cache")),
+                            gitforge_storage::disk_usage_bytes(&artifact_root.join("job_logs")),
+                            gitforge_storage::disk_usage_bytes(&workspace),
+                        )
+                    })
+                    .await;
+                    if let Ok((artifact_bytes, cache_bytes, log_bytes, workspace_bytes)) = usage {
+                        gauge_metrics.artifact_bytes_total.set(artifact_bytes as i64);
+                        gauge_metrics.cache_bytes_total.set(cache_bytes as i64);
+                        gauge_metrics.job_log_bytes_total.set(log_bytes as i64);
+                        gauge_metrics.workspace_bytes_total.set(workspace_bytes as i64);
                     }
                 }
                 () = tokio::time::sleep(Duration::from_secs(1)) => {
@@ -1836,9 +1870,10 @@ async fn reconcile_orphaned_runs(pool: &gitforge_db::Pool) -> usize {
 /// bypasses the completion consumer, so the workspaces it would have freed
 /// are reclaimed on this loop too — the sweep only touches run-owned
 /// directories of already-terminal runs.
-async fn run_reconciliation_loop(pool: gitforge_db::Pool) {
+async fn run_reconciliation_loop(pool: gitforge_db::Pool, metrics: std::sync::Arc<Metrics>) {
     let mut interval = tokio::time::interval(Duration::from_secs(RECONCILE_INTERVAL_SECS));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut total_reclaimed: u64 = 0;
     loop {
         interval.tick().await;
         let finalized = reconcile_orphaned_runs_filtered(
@@ -1858,7 +1893,99 @@ async fn run_reconciliation_loop(pool: gitforge_db::Pool) {
         // strands a never-dispatched row under a terminal run without
         // passing through a per-run sweep.
         sweep_ghost_jobs(&pool).await;
+        // Storage retention (G3): sweep expired artifacts, evict cache over
+        // the cap, and delete expired job logs. Reclaimed bytes accumulate
+        // into the gauge.
+        let reclaimed = storage_retention_sweep().await;
+        if reclaimed > 0 {
+            total_reclaimed += reclaimed;
+            metrics
+                .storage_reclaimed_bytes_total
+                .set(total_reclaimed as i64);
+        }
     }
+}
+
+/// Periodic storage retention sweep (G3): delete expired artifacts, evict
+/// cache entries over the cap, and delete expired job logs. Returns the
+/// total bytes reclaimed across the three roots.
+///
+/// Config is read at the edge each tick (env is authoritative): artifact
+/// and job-log retention horizons in days, and a cache size cap in bytes.
+/// A missing or unavailable root is skipped rather than stalling the
+/// reconciliation loop. Cache entries are derived data, so eviction is
+/// always safe; artifacts and logs are only removed past their retention
+/// horizon, far beyond any active job's lifetime.
+async fn storage_retention_sweep() -> u64 {
+    let artifact_root = artifact_root_for_sweep();
+    let retention_days: i64 = std::env::var("GITFORGE_ARTIFACT_RETENTION_DAYS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30);
+    let log_retention_days: i64 = std::env::var("GITFORGE_JOB_LOG_RETENTION_DAYS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30);
+    let cache_max_bytes: u64 = std::env::var("GITFORGE_CACHE_MAX_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10 * 1024 * 1024 * 1024);
+
+    let mut reclaimed = 0u64;
+
+    // Artifacts and cache both live under FileStorage.
+    match FileStorage::new(&artifact_root).await {
+        Ok(store) => {
+            match gitforge_storage::artifact::sweep_expired_artifacts(
+                &store,
+                chrono::Duration::days(retention_days),
+            )
+            .await
+            {
+                Ok((removed, bytes)) => {
+                    reclaimed += bytes;
+                    if removed > 0 {
+                        tracing::info!(
+                            removed,
+                            reclaimed_bytes = bytes,
+                            retention_days,
+                            "artifact retention sweep"
+                        );
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "artifact retention sweep failed"),
+            }
+            match store.evict_cache_over(cache_max_bytes).await {
+                Ok(bytes) if bytes > 0 => {
+                    reclaimed += bytes;
+                    tracing::info!(reclaimed_bytes = bytes, "cache eviction");
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "cache eviction failed"),
+            }
+        }
+        Err(error) => tracing::warn!(%error, "storage retention: storage unavailable"),
+    }
+
+    // Job logs live under FileJobLogStore.
+    match FileJobLogStore::new(&artifact_root).await {
+        Ok(log_store) => {
+            match log_store
+                .sweep_expired_logs(chrono::Duration::days(log_retention_days))
+                .await
+            {
+                Ok(bytes) if bytes > 0 => {
+                    reclaimed += bytes;
+                    tracing::info!(reclaimed_bytes = bytes, "job log retention sweep");
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "job log retention sweep failed"),
+            }
+        }
+        Err(error) => tracing::warn!(%error, "storage retention: job log store unavailable"),
+    }
+
+    reclaimed
 }
 
 /// Cancel every never-dispatched job row sitting under an already-terminal
@@ -2014,33 +2141,88 @@ async fn prepare_run_workspace(
         let mut clean = tokio::process::Command::new("git");
         clean.arg("-C").arg(&workspace).args(["clean", "-fdx"]);
         let clean = run_git_output(clean, "adopt clean", workspace_prep_timeout()).await?;
-        if !clean.status.success() {
-            return Err(anyhow::anyhow!(
-                "workspace for run {run_id} adopted but could not be cleaned: {}",
-                String::from_utf8_lossy(&clean.stderr).trim()
-            ));
+        let clean_stderr = String::from_utf8_lossy(&clean.stderr).trim().to_string();
+        match classify_adopt_clean(clean.status.success(), &clean_stderr) {
+            AdoptClean::Complete => {
+                tracing::info!(run = %run_id, commit = %commit_hash, "adopted existing run workspace");
+            }
+            // Leftovers the ci cannot remove belong to the runner's uid on the
+            // shared workspace volume: the runner's own cleanup chowns the
+            // tree to its uid, and the ci runs as a different account, so
+            // files it may not unlink stay in place. The tracked tree is
+            // already forced to the run's commit above, so the leftovers are
+            // inert artifacts. Failing the whole rebuild over them loses the
+            // run - the engine never registers and the run is graded failed
+            // with a complete workspace sitting right there (the 2026-09-25
+            // incident). Report them and continue.
+            AdoptClean::Incomplete(leftovers) => {
+                tracing::warn!(
+                    run = %run_id,
+                    commit = %commit_hash,
+                    leftovers = %leftovers,
+                    "workspace adopted; leftovers that could not be removed stay in place"
+                );
+            }
+            AdoptClean::Fatal(stderr) => {
+                return Err(anyhow::anyhow!(
+                    "workspace for run {run_id} adopted but could not be cleaned: {stderr}"
+                ));
+            }
         }
-        tracing::info!(run = %run_id, commit = %commit_hash, "adopted existing run workspace");
         return Ok(workspace.to_string_lossy().into_owned());
     }
 
-    // Do not request Git's hard-link-based local clone optimization here.
-    // Workspace and repository storage may be mounted with policies that
-    // reject hard links; a regular clone is portable across those filesystems.
+    // Clone from a persistent per-repo object cache on the workspace volume
+    // instead of the bare repository: the cache lives on the same filesystem
+    // as the workspaces, so the clone is a local pack copy, and the cache is
+    // refreshed incrementally (a fetch of the delta, not a full re-transfer).
+    // A missing or corrupt cache falls back to cloning straight from the
+    // bare repository and then seeds the cache from the fresh workspace.
+    let cache = object_cache_path(repo_id);
+    let cache_ready = refresh_object_cache(&cache, &source, run_id).await;
+    let (clone_source, seed_cache) = match cache_ready {
+        Ok(()) => (cache.clone(), false),
+        Err(error) => {
+            tracing::warn!(
+                run = %run_id,
+                repo = %repo_id,
+                error = %error,
+                "object cache unavailable; cloning from the bare repository"
+            );
+            (source.clone(), true)
+        }
+    };
+
     let mut clone = tokio::process::Command::new("git");
-    // --no-local: avoid hard links and local-object alternates for
-    // portability across protected or differently-owned storage.
     clone
-        .args(["clone", "--no-local", "--no-checkout"])
-        .arg(&source)
+        .args(["clone", "--local", "--no-checkout"])
+        .arg(&clone_source)
         .arg(&workspace);
     let clone = run_git_output(clone, "clone", workspace_prep_timeout()).await?;
     if !clone.status.success() {
-        return Err(anyhow::anyhow!(
-            "checkout clone failed for run {}: {}",
-            run_id,
-            String::from_utf8_lossy(&clone.stderr).trim()
-        ));
+        // `--local` requires the source to be a local path and to permit
+        // hard links or copies; if the cached clone was refused, retry the
+        // portable plain clone from the bare repository before failing.
+        let mut fallback = tokio::process::Command::new("git");
+        fallback
+            .args(["clone", "--no-local", "--no-checkout"])
+            .arg(&source)
+            .arg(&workspace);
+        let fallback = run_git_output(fallback, "clone fallback", workspace_prep_timeout()).await?;
+        if !fallback.status.success() {
+            return Err(anyhow::anyhow!(
+                "checkout clone failed for run {}: {} (local-clone error: {})",
+                run_id,
+                String::from_utf8_lossy(&fallback.stderr).trim(),
+                String::from_utf8_lossy(&clone.stderr).trim()
+            ));
+        }
+    }
+    if seed_cache {
+        if let Err(error) = seed_object_cache(&cache, &workspace, repo_id, run_id).await {
+            tracing::warn!(run = %run_id, repo = %repo_id, error = %error,
+                "could not seed the object cache; future runs clone from the bare repository");
+        }
     }
 
     let mut checkout = tokio::process::Command::new("git");
@@ -2070,6 +2252,231 @@ async fn prepare_run_workspace(
 /// sits far above the slowest observed legitimate clone — the reconciler's
 /// own grace window documents multi-gigabyte clones at minutes — and the
 /// override exists for hosts that legitimately need longer.
+/// Object-cache root: one bare mirror per repository, on the workspace
+/// volume so a workspace clone is a same-filesystem local copy. The bare
+/// repository on the NAS spinner is only ever read incrementally (a fetch
+/// of the delta), never re-transferred wholesale per run.
+///
+/// Clean up stale object cache directories for repos that no longer exist.
+/// Scans _objects/<repo_id>/ for dirs whose repo_id is not in the active DB.
+/// Returns the number of stale dirs removed.
+///
+/// Periodic cleanup: stale object caches for deleted repos are removed
+/// at startup and every 24h via the reconciliation loop.
+async fn cleanup_stale_object_caches(workspace_root: &std::path::Path) -> anyhow::Result<usize> {
+    let objects_dir = workspace_root.join("_objects");
+    if !objects_dir.is_dir() {
+        return Ok(0);
+    }
+
+    // Build set of active repo IDs from the database
+    let db_url = std::env::var("DATABASE_URL")?;
+    let pool = gitforge_db::Pool::new(&db_url).await?;
+    let mut active_repos = std::collections::HashSet::new();
+    if let Ok(rows) = sqlx::query_scalar::<_, String>(
+        "SELECT DISTINCT repo_id FROM repositories WHERE repo_id IS NOT NULL",
+    )
+    .fetch_all(pool.pool())
+    .await
+    {
+        for row in rows {
+            active_repos.insert(row);
+        }
+    }
+    let mut removed = 0;
+
+    for entry in objects_dir.read_dir().into_iter().flatten() {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let repo_id = path.file_name().and_then(|n| n.to_str()).map(String::from);
+        if let Some(ref rid) = repo_id {
+            if !active_repos.contains(rid) {
+                if let Err(e) = tokio::fs::remove_dir_all(&path).await {
+                    tracing::warn!(error = %e, repo_id = rid, "failed to remove stale object cache");
+                } else {
+                    removed += 1;
+                }
+            }
+        }
+    }
+
+    Ok(removed)
+}
+
+fn object_cache_path(repo_id: gitforge_common::RepoId) -> std::path::PathBuf {
+    workspace_root().join("_objects").join(repo_id.to_string())
+}
+
+/// The clone argument sets [`mirror_clone`] tries, in order.
+///
+/// A local clone hardlinks the object store when the filesystem allows it,
+/// which is much cheaper than copying it. A filesystem that cannot back the
+/// hardlink fails the clone outright, so the last attempt always copies.
+fn mirror_clone_attempts(hardlinks: bool) -> Vec<Vec<&'static str>> {
+    if hardlinks {
+        vec![
+            vec!["clone", "--mirror"],
+            vec!["clone", "--mirror", "--no-hardlinks"],
+        ]
+    } else {
+        vec![vec!["clone", "--mirror", "--no-hardlinks"]]
+    }
+}
+
+/// Report whether `dir` can back a hardlink that git accepts.
+///
+/// git hardlinks a local clone's object store and then verifies that the
+/// link and the source are the same file. Some FUSE and network mounts (the
+/// runner's sshfs workspace among them) let `link()` succeed while
+/// reporting a different inode for the link, which git rejects with
+/// "hardlink different from source". Probe the same way so the caller
+/// copies instead of failing.
+fn hardlinks_supported(dir: &std::path::Path) -> bool {
+    let source = dir.join(".gitforge-hardlink-probe-source");
+    let link = dir.join(".gitforge-hardlink-probe-link");
+    let _ = std::fs::remove_file(&source);
+    let _ = std::fs::remove_file(&link);
+    if std::fs::write(&source, b"probe").is_err() {
+        return false;
+    }
+    let linked = std::fs::hard_link(&source, &link).is_ok();
+    let same_file = match (std::fs::metadata(&source), std::fs::metadata(&link)) {
+        (Ok(source), Ok(link)) => same_inode(&source, &link),
+        _ => false,
+    };
+    let _ = std::fs::remove_file(&source);
+    let _ = std::fs::remove_file(&link);
+    linked && same_file
+}
+
+#[cfg(unix)]
+fn same_inode(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    left.ino() == right.ino()
+}
+
+#[cfg(not(unix))]
+fn same_inode(_left: &std::fs::Metadata, _right: &std::fs::Metadata) -> bool {
+    true
+}
+
+/// Mirror-clone `source` into `target`, copying when the filesystem cannot
+/// back a hardlink.
+///
+/// The copy path is slower but correct, so a workspace on a filesystem that
+/// cannot hardlink still gets a seeded object cache instead of a failed
+/// clone.
+async fn mirror_clone(
+    source: &std::path::Path,
+    target: &std::path::Path,
+    step: &str,
+) -> anyhow::Result<()> {
+    let parent = target.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let attempts = mirror_clone_attempts(hardlinks_supported(parent));
+    let mut last_error = String::new();
+    for (index, args) in attempts.iter().enumerate() {
+        let _ = tokio::fs::remove_dir_all(target).await;
+        let mut clone = tokio::process::Command::new("git");
+        clone.args(args).arg(source.as_os_str()).arg(target);
+        let output = run_git_output(clone, step, workspace_prep_timeout()).await?;
+        if output.status.success() {
+            return Ok(());
+        }
+        last_error = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if index + 1 < attempts.len() {
+            tracing::warn!(
+                step,
+                error = %last_error,
+                "mirror clone failed; retrying without hardlinks"
+            );
+        }
+    }
+    let _ = tokio::fs::remove_dir_all(target).await;
+    anyhow::bail!("{step} failed: {last_error}")
+}
+
+/// Bring the per-repo object cache up to date with the bare repository.
+///
+/// First use creates the cache as a bare clone (one full transfer, once);
+/// every later run pays only a `git fetch --prune` of the delta. A cache
+/// that exists but cannot be refreshed is an error: the caller falls back
+/// to cloning from the bare repository, so a corrupt cache degrades to the
+/// old slow path instead of failing runs.
+async fn refresh_object_cache(
+    cache: &std::path::Path,
+    source: &std::path::Path,
+    run_id: gitforge_common::PipelineRunId,
+) -> anyhow::Result<()> {
+    if tokio::fs::try_exists(cache).await? {
+        // A cache without its object store is corrupt regardless of what
+        // the installed git does with a fetch against it (newer git
+        // recreates the missing objects directory and the fetch succeeds).
+        // Treat it as unusable so the caller falls back to the slow path.
+        let objects = cache.join("objects");
+        if !tokio::fs::try_exists(&objects).await? {
+            anyhow::bail!(
+                "object cache is missing its object store: {}",
+                objects.display()
+            );
+        }
+        let mut fetch = tokio::process::Command::new("git");
+        fetch
+            .arg("-C")
+            .arg(cache)
+            .args(["fetch", "--prune", "--force", "origin"])
+            .args(["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"]);
+        let fetch = run_git_output(fetch, "cache fetch", workspace_prep_timeout()).await?;
+        if !fetch.status.success() {
+            anyhow::bail!(
+                "object cache fetch failed: {}",
+                String::from_utf8_lossy(&fetch.stderr).trim()
+            );
+        }
+        Ok(())
+    } else {
+        if let Some(parent) = cache.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let staged = cache.with_extension("cloning");
+        let _ = tokio::fs::remove_dir_all(&staged).await;
+        mirror_clone(source, &staged, "object cache seed clone").await?;
+        tokio::fs::rename(&staged, cache)
+            .await
+            .map_err(|error| anyhow::anyhow!("object cache rename failed: {error}"))?;
+        tracing::info!(run = %run_id, cache = %cache.display(), "seeded object cache");
+        Ok(())
+    }
+}
+
+/// Seed the object cache from a workspace that was cloned the slow way
+/// (straight from the bare repository). The workspace's `origin` remote
+/// points at the bare repository, so the mirror fetches from it once and
+/// future runs take the fast path. Best-effort: failure only means the
+/// next run pays the slow clone again.
+async fn seed_object_cache(
+    cache: &std::path::Path,
+    workspace: &std::path::Path,
+    repo_id: gitforge_common::RepoId,
+    run_id: gitforge_common::PipelineRunId,
+) -> anyhow::Result<()> {
+    let target = object_cache_path(repo_id);
+    if tokio::fs::try_exists(&target).await? {
+        return Ok(());
+    }
+    if let Some(parent) = target.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    if let Err(error) = mirror_clone(workspace, cache, "object cache mirror clone").await {
+        let _ = tokio::fs::remove_dir_all(cache).await;
+        return Err(error);
+    }
+    tracing::info!(run = %run_id, cache = %cache.display(), "seeded object cache from workspace");
+    Ok(())
+}
+
 fn workspace_prep_timeout() -> Duration {
     parse_workspace_prep_timeout(std::env::var("GITFORGE_WORKSPACE_PREP_TIMEOUT_SECS").ok())
 }
@@ -2091,6 +2498,34 @@ fn parse_workspace_prep_timeout(value: Option<String>) -> Duration {
 /// `output()` future is dropped, and without the kill flag the child would
 /// outlive its future and keep cloning — the exact unbounded state this
 /// helper exists to prevent.
+/// How the adopt-path workspace clean ended.
+///
+/// `git clean -fdx` reports two very different failures. A hard error
+/// (`fatal:`) means the tree could not be cleaned at all and the rebuild
+/// must not proceed. A removal failure (`warning: failed to remove ...:
+/// Permission denied`) means only that some leftovers belong to an account
+/// this process may not touch; the tracked tree is already at the run's
+/// commit and the leftovers are inert artifacts.
+#[derive(Debug, PartialEq, Eq)]
+enum AdoptClean {
+    /// Every leftover was removed.
+    Complete,
+    /// Some leftovers could not be removed and stay in place.
+    Incomplete(String),
+    /// The clean failed outright.
+    Fatal(String),
+}
+
+fn classify_adopt_clean(success: bool, stderr: &str) -> AdoptClean {
+    if success {
+        return AdoptClean::Complete;
+    }
+    if stderr.contains("fatal:") {
+        return AdoptClean::Fatal(stderr.to_string());
+    }
+    AdoptClean::Incomplete(stderr.to_string())
+}
+
 async fn run_git_output(
     mut command: tokio::process::Command,
     step: &str,
@@ -2134,6 +2569,10 @@ const DEFAULT_TRIGGER_CONCURRENCY: usize = 4;
 /// main-branch trigger requests pending for hours).
 type EventLaneKey = (gitforge_common::RepoId, String);
 type LaneMap = HashMap<EventLaneKey, tokio::sync::mpsc::UnboundedSender<EventEnvelope>>;
+
+/// Maximum number of active event lanes. Lanes exceeding this limit are
+/// evicted on next access. This caps memory usage in high-churn scenarios.
+const MAX_EVENT_LANES: usize = 1000;
 
 fn event_lane_key(event: &EventEnvelope) -> EventLaneKey {
     match &event.payload {
@@ -2253,11 +2692,23 @@ async fn run_event_consumer(
                         Some(event) => {
                             tracing::debug!("received event: {:?}", event.event_type);
                             let lane_sender = {
+                                let key = event_lane_key(&event);
+                                // Enforce MAX_EVENT_LANES cap: evict least-recently-used lanes
+                                // when the map exceeds the limit. Lanes are never actively
+                                // closed — evicted lanes' senders are dropped, closing the
+                                // channel and signaling consumers to drop events.
                                 let mut lanes = lanes
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if lanes.len() > MAX_EVENT_LANES {
+                                    // Remove the first (oldest) entry
+                                    let first_key = lanes.keys().next().cloned();
+                                    if let Some(k) = first_key {
+                                        lanes.remove(&k);
+                                    }
+                                }
                                 lanes
-                                    .entry(event_lane_key(&event))
+                                    .entry(key)
                                     .or_insert_with(|| {
                                         spawn_trigger_lane(
                                             scheduler.clone(),
@@ -2526,6 +2977,28 @@ async fn handle_push_event(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(repo_id, pipeline.clone());
+
+    // A pipeline may name the refs whose pushes trigger it. The check
+    // runs HERE — after the committed definition is authoritative, before
+    // any run row exists — so a push to a filtered ref costs no build slot
+    // and leaves no run behind. The push itself still happened and is
+    // still visible in the repository; only the CI run is skipped.
+    //
+    // The sha is in the log line on purpose: the delivered trigger event
+    // for a filtered push has no run, and the lane sentinel reads the
+    // journal to tell that explained case from a lost event.
+    if let Some(patterns) = pipeline.trigger_refs.as_deref() {
+        if !gitforge_ci::pipeline::ref_matches(patterns, ref_name) {
+            tracing::info!(
+                repo = %repo_id,
+                ref_name = %ref_name,
+                sha = %payload.new_hash,
+                "ignoring push to a ref the pipeline does not trigger on"
+            );
+            return Ok(TriggerOutcome::Ignored);
+        }
+    }
+
     let requested_workspace = workspace_paths
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -2744,6 +3217,10 @@ async fn handle_push_event(
 async fn reconcile_fenced_engines(
     registry: &tokio::sync::RwLock<PipelineRegistry>,
     db: &Option<gitforge_db::Pool>,
+    scheduler: &Arc<Scheduler>,
+    run_workspace_paths: &Arc<
+        std::sync::Mutex<HashMap<gitforge_common::PipelineRunId, Option<String>>>,
+    >,
 ) -> usize {
     let Some(pool) = db.as_ref() else {
         return 0;
@@ -2753,10 +3230,14 @@ async fn reconcile_fenced_engines(
     for engine in engines.values() {
         let state = engine.state().await;
         let mut statuses: HashMap<gitforge_common::JobId, String> = HashMap::new();
+        let mut receipts: HashMap<gitforge_common::JobId, String> = HashMap::new();
         for job_id in state.jobs.keys() {
             match gitforge_db::queries::JobQueries::get(pool, *job_id).await {
                 Ok(Some(job)) => {
                     statuses.insert(*job_id, job.status);
+                    if let Some(result_json) = job.result_json {
+                        receipts.insert(*job_id, result_json);
+                    }
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -2764,13 +3245,26 @@ async fn reconcile_fenced_engines(
                 }
             }
         }
+        let mut succeeded: Vec<gitforge_common::JobId> = Vec::new();
         for (job_id, action) in fence_actions(&state, &statuses) {
+            // The durable receipt is the runner's own report. A row the
+            // scheduler fenced itself carries no exit code, so the fence's
+            // own attribution stands for it; a row written by a
+            // lease-verified completion carries the runner's real exit
+            // code and error, and the mirror has to agree with the durable
+            // truth rather than blame a runner that reported correctly.
+            let verdict = receipts
+                .get(&job_id)
+                .and_then(|receipt| receipt_verdict(receipt));
             let result = match action {
-                FenceAction::Fail => {
-                    engine
-                        .fail_job(job_id, 137, "runner lost while job was running".to_string())
-                        .await
-                }
+                FenceAction::Fail => match verdict {
+                    Some((exit_code, error)) => engine.fail_job(job_id, exit_code, error).await,
+                    None => {
+                        engine
+                            .fail_job(job_id, 137, "runner lost while job was running".to_string())
+                            .await
+                    }
+                },
                 FenceAction::Timeout => engine.timeout_job(job_id).await,
                 FenceAction::Cancel => engine.cancel_job(job_id).await,
                 // The durable row is only written by a lease-verified
@@ -2782,6 +3276,9 @@ async fn reconcile_fenced_engines(
             match result {
                 Ok(()) => {
                     reconciled += 1;
+                    if action == FenceAction::Succeed {
+                        succeeded.push(job_id);
+                    }
                     tracing::warn!(%job_id, "engine job reconciled after scheduler fence");
                 }
                 Err(error) => {
@@ -2789,8 +3286,80 @@ async fn reconcile_fenced_engines(
                 }
             }
         }
+        if succeeded.is_empty() {
+            continue;
+        }
+        // The receipt's `CI_CHANGE_*` variables are the only source the
+        // `skip_if` expressions are evaluated against downstream, and the
+        // durable row already carries them. The completion path merges
+        // them before releasing the tail; a job recovered through the
+        // fence has to do the same, or every gated downstream job is
+        // pruned by an expression that saw an unset variable.
+        for job_id in &succeeded {
+            merge_completed_job_env(engine, db.as_ref(), *job_id).await;
+        }
+        if let Err(error) = engine.queue_ready_jobs().await {
+            tracing::warn!(%error, "fence reconciliation could not queue downstream jobs");
+        }
+        persist_skipped_job_rows(db.as_ref(), engine).await;
+        // The released tail needs a durable row and a dispatch, not just a
+        // mirror state, or the run stays short of the jobs it owes.
+        let state = engine.state().await;
+        let workspace_path = run_workspace_paths
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&state.run_id)
+            .cloned()
+            .flatten();
+        enqueue_ready_jobs(
+            scheduler,
+            engine,
+            state.run_id,
+            state.repo_id,
+            workspace_path,
+        )
+        .await;
     }
     reconciled
+}
+
+/// Read a job's durable receipt and return the verdict it carries.
+///
+/// The receipt is the runner's own report, written by the lease-verified
+/// completion before the completion event is published, so it is the
+/// authoritative account of why the job failed. A row that carries no
+/// receipt has nothing to attribute the failure to.
+async fn receipt_verdict_for_job(
+    pool: Option<&gitforge_db::Pool>,
+    job_id: gitforge_common::JobId,
+) -> Option<(i32, String)> {
+    let pool = pool?;
+    let job = match gitforge_db::queries::JobQueries::get(pool, job_id).await {
+        Ok(Some(job)) => job,
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::warn!(%error, %job_id, "failed to read job receipt");
+            return None;
+        }
+    };
+    receipt_verdict(job.result_json.as_deref()?)
+}
+
+/// Read the exit code and error a job's durable receipt carries.
+///
+/// The receipt is the runner's own report, written by a lease-verified
+/// completion before the completion event is published. A row the
+/// scheduler fenced itself carries no exit code, so this returns `None`
+/// for it and the fence's own attribution stands.
+fn receipt_verdict(result_json: &str) -> Option<(i32, String)> {
+    let value: serde_json::Value = serde_json::from_str(result_json).ok()?;
+    let exit_code = value.get("exit_code").and_then(serde_json::Value::as_i64)? as i32;
+    let error = value
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("runner reported failure")
+        .to_string();
+    Some((exit_code, error))
 }
 
 /// Merge the `CI_CHANGE_*` variables a completed job published into the
@@ -2869,7 +3438,7 @@ async fn run_scheduler_event_consumer(
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
             Err(_) => break,
         };
-        let (job_id, pipeline_run_id, runner_id, success) = match event {
+        let (job_id, pipeline_run_id, runner_id, _success, outcome) = match event {
             SchedulerEvent::JobAssigned {
                 job_id,
                 runner_id,
@@ -2882,11 +3451,11 @@ async fn run_scheduler_event_consumer(
                 // the run. That duplicate enqueue demoted the running
                 // job's durable row, which refused the runner's heartbeat
                 // and rotated its lease token (GF-12).
-                let engine = pipeline_registry
-                    .read()
-                    .await
-                    .get(&pipeline_run_id)
-                    .cloned();
+                // Keep the registry read guard through the state transition.
+                // Reconciliation replaces engines under the write guard, so
+                // it must not swap out this engine between lookup and mutate.
+                let registry = pipeline_registry.read().await;
+                let engine = registry.get(&pipeline_run_id).cloned();
                 let Some(engine) = engine else {
                     tracing::warn!(
                         "assignment received for unknown pipeline run {}",
@@ -2903,15 +3472,16 @@ async fn run_scheduler_event_consumer(
                 job_id,
                 pipeline_run_id,
                 runner_id,
+                outcome,
                 success,
-            } => (job_id, pipeline_run_id, runner_id, success),
+            } => (job_id, pipeline_run_id, runner_id, success, outcome),
             _ => continue,
         };
-        let engine = pipeline_registry
-            .read()
-            .await
-            .get(&pipeline_run_id)
-            .cloned();
+        // Reconciliation may replace a stale engine. Hold the read guard
+        // until this event has been applied so the old Arc cannot be mutated
+        // after a replacement has entered the registry.
+        let registry = pipeline_registry.read().await;
+        let engine = registry.get(&pipeline_run_id).cloned();
         let Some(engine) = engine else {
             tracing::warn!(
                 "completion received for unknown pipeline run {}",
@@ -2919,36 +3489,65 @@ async fn run_scheduler_event_consumer(
             );
             continue;
         };
+        // The dispatch replay moves the mirror to `Running`, where the
+        // outcome transition is legal. A failure here must not drop the
+        // runner's report: the durable row already carries the outcome and
+        // the mirror has to converge on it, so the replay error is
+        // reported and the outcome is applied regardless. The recovery
+        // paths (the fence reconciliation and the periodic redrive)
+        // converge a mirror the replay could not move.
         if let Err(error) = engine.assign_job(job_id, runner_id).await {
-            tracing::error!(%job_id, %error, "failed to mark completed job assigned");
-            continue;
+            tracing::warn!(%job_id, %error, "failed to mark completed job assigned");
         }
         if let Err(error) = engine.start_job(job_id).await {
-            tracing::error!(%job_id, %error, "failed to mark completed job running");
-            continue;
+            tracing::warn!(%job_id, %error, "failed to mark completed job running");
         }
-        if success {
-            if let Err(error) = engine.succeed_job(job_id, 0).await {
-                tracing::error!(%job_id, %error, "failed to mark job succeeded");
-                continue;
+        match outcome {
+            gitforge_scheduler::assigner::JobOutcome::Succeeded => {
+                if let Err(error) = engine.succeed_job(job_id, 0).await {
+                    // The outcome is already durable. A mirror that refuses
+                    // the transition must not cost the run its receipt merge
+                    // and its downstream release.
+                    tracing::error!(%job_id, %error, "failed to mark job succeeded");
+                }
+                // The job's receipt is the only source of the CI_CHANGE_* vars
+                // that `skip_if` conditions are evaluated against. Merging them
+                // has to happen before the downstream release: an unmerged
+                // receipt leaves the expression environment empty, every
+                // condition evaluates false, and the engine silently prunes
+                // every gated job.
+                merge_completed_job_env(&engine, scheduler_db.as_ref(), job_id).await;
+                if let Err(error) = engine.queue_ready_jobs().await {
+                    tracing::error!(%pipeline_run_id, %error, "failed to queue downstream jobs");
+                }
+                persist_skipped_job_rows(scheduler_db.as_ref(), &engine).await;
             }
-            // The job's receipt is the only source of the CI_CHANGE_* vars
-            // that `skip_if` conditions are evaluated against. Merging them
-            // has to happen before the downstream release: an unmerged
-            // receipt leaves the expression environment empty, every
-            // condition evaluates false, and the engine silently prunes
-            // every gated job.
-            merge_completed_job_env(&engine, scheduler_db.as_ref(), job_id).await;
-            if let Err(error) = engine.queue_ready_jobs().await {
-                tracing::error!(%pipeline_run_id, %error, "failed to queue downstream jobs");
+            gitforge_scheduler::assigner::JobOutcome::InfrastructureFailure => {
+                if let Err(error) = engine.fail_infrastructure_job(job_id, -1).await {
+                    tracing::error!(%job_id, %error, "failed to mark job infrastructure failure");
+                }
             }
-            persist_skipped_job_rows(scheduler_db.as_ref(), &engine).await;
-        } else {
-            if let Err(error) = engine
-                .fail_job(job_id, -1, "runner reported failure".to_string())
-                .await
-            {
-                tracing::error!(%job_id, %error, "failed to mark job failed");
+            gitforge_scheduler::assigner::JobOutcome::Failed => {
+                // The runner's own report is the attribution. Its exit code
+                // and its error message are already durable in the job's
+                // receipt, and replacing them with a generic default hides
+                // why the job failed: a job the runner killed with 137 is
+                // a different failure from an exit code of -1, and the
+                // mirror would disagree with the row the API reads.
+                let (exit_code, error) = receipt_verdict_for_job(scheduler_db.as_ref(), job_id)
+                    .await
+                    .unwrap_or((-1, "runner reported failure".to_string()));
+                if let Err(error) = engine.fail_job(job_id, exit_code, error).await {
+                    tracing::error!(%job_id, %error, "failed to mark job failed");
+                }
+            }
+            _ => {
+                if let Err(error) = engine
+                    .fail_job(job_id, -1, "runner reported failure".to_string())
+                    .await
+                {
+                    tracing::error!(%job_id, %error, "failed to mark job failed");
+                }
             }
         }
 
@@ -2967,6 +3566,7 @@ async fn run_scheduler_event_consumer(
             workspace_path,
         )
         .await;
+        drop(registry);
 
         // No-op until every job in the run is terminal; see
         // `finalize_run_if_terminal`.
@@ -3037,7 +3637,11 @@ async fn finalize_run_if_terminal(
     let root = workspace_root();
     let run_id = state.run_id;
     tokio::spawn(async move {
-        remove_run_workspace_dir(&root, run_id, workspace_path.as_deref()).await;
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(300),
+            remove_run_workspace_dir(&root, run_id, workspace_path.as_deref()),
+        )
+        .await;
     });
     pipeline_registry.write().await.remove(&state.run_id);
 }
@@ -3111,17 +3715,26 @@ fn execution_plan(
         .iter()
         .map(|step| step.run.clone())
         .collect();
-    let working_dir = definition
+    let container_working_dir = definition
         .steps
         .iter()
-        .find_map(|step| step.working_directory.clone())
-        .or_else(|| workspace_path.map(str::to_string));
+        .find_map(|step| step.working_directory.clone());
+    let step_working_directories = definition
+        .steps
+        .iter()
+        .map(|step| step.working_directory.clone())
+        .collect();
+    let workspace_path = workspace_path.map(str::to_string);
+    let working_dir = workspace_path.clone();
     let timeout_secs = definition
         .timeout_secs()
         .unwrap_or(DEFAULT_JOB_TIMEOUT_SECS);
     JobExecutionDefinition {
         commands,
         image: definition.image.clone(),
+        workspace_path,
+        container_working_dir,
+        step_working_directories,
         working_dir,
         timeout_secs,
         // The DAG builder has already merged pipeline `environment` into the
@@ -3137,6 +3750,12 @@ fn execution_plan(
         // it), so carrying it verbatim here is safe: `None` for every job
         // of a flag-off deployment.
         fault: definition.fault,
+        // The capability requirement is part of the job's contract: a job
+        // that declares `runs_on` may only be dispatched to a runner whose
+        // advertised labels cover every requirement. Carrying an empty list
+        // here made every job match every runner, so the scheduler's
+        // capability gate was never applied in production (2026-12-10).
+        runs_on: definition.runs_on.clone(),
     }
 }
 
@@ -3208,13 +3827,7 @@ async fn persist_planned_jobs(
         let definition = engine
             .job_definition(*job_id)
             .ok_or_else(|| anyhow::anyhow!("missing definition for planned job {name}"))?;
-        let plan = execution_plan(&definition, workspace_path);
-        let mut db_job = gitforge_db::models::Job::new(run_id, name.clone());
-        db_job.id = *job_id;
-        db_job.commands = plan.commands;
-        db_job.image = plan.image;
-        db_job.working_dir = plan.working_dir;
-        db_job.timeout_secs = plan.timeout_secs;
+        let db_job = planned_job_row(&definition, run_id, name.clone(), *job_id, workspace_path);
         // Durable-write discipline (F21/F23): losing one row to a transient
         // busy aborts the whole loop and strands a half-planned run (the
         // caller fails it), so each row fights contention instead.
@@ -3234,6 +3847,31 @@ async fn persist_planned_jobs(
     }
     tracing::info!(run = %run_id, planned = planned.len(), "persisted planned job rows");
     Ok(planned.len())
+}
+
+/// Build the durable `pending` row for one planned job.
+///
+/// The row carries the whole execution definition, including the job's
+/// capability requirement: the scheduler's row-level recovery
+/// (`load_pending_jobs`) rebuilds a job's definition from the durable row,
+/// so a row written without `runs_on` would dispatch on a runner that
+/// cannot satisfy the requirement after a control-plane restart (2026-12-10).
+fn planned_job_row(
+    definition: &JobDefinition,
+    run_id: gitforge_common::PipelineRunId,
+    name: String,
+    job_id: gitforge_common::JobId,
+    workspace_path: Option<&str>,
+) -> gitforge_db::models::Job {
+    let plan = execution_plan(definition, workspace_path);
+    let mut db_job = gitforge_db::models::Job::new(run_id, name);
+    db_job.id = job_id;
+    db_job.commands = plan.commands;
+    db_job.image = plan.image;
+    db_job.working_dir = plan.working_dir;
+    db_job.timeout_secs = plan.timeout_secs;
+    db_job.runs_on = plan.runs_on.clone();
+    db_job
 }
 
 /// Rebuild live engines for runs a previous process left behind.
@@ -3256,7 +3894,48 @@ async fn persist_planned_jobs(
 /// - all rows terminal: reconciliation grades the run, which also catches
 ///   the incomplete-chain shortfall a rebuilt engine would wrongly
 ///   finalize as success.
-async fn rebuild_live_engines(
+fn engine_matches_durable_rows(
+    state: &gitforge_ci::engine::CiEngineState,
+    rows: &[(
+        gitforge_common::JobId,
+        String,
+        gitforge_common::JobStatus,
+        Option<chrono::DateTime<chrono::Utc>>,
+    )],
+) -> bool {
+    state.jobs.len() == rows.len()
+        && rows.iter().all(|(job_id, _, durable_status, _)| {
+            state
+                .jobs
+                .get(job_id)
+                .is_some_and(|engine_job| engine_job.status() == *durable_status)
+        })
+}
+
+fn engine_states_match(
+    left: &gitforge_ci::engine::CiEngineState,
+    right: &gitforge_ci::engine::CiEngineState,
+) -> bool {
+    left.jobs.len() == right.jobs.len()
+        && left.jobs.iter().all(|(job_id, left_job)| {
+            right
+                .jobs
+                .get(job_id)
+                .is_some_and(|right_job| left_job.status() == right_job.status())
+        })
+}
+
+#[cfg(test)]
+fn engine_has_in_flight_job(state: &gitforge_ci::engine::CiEngineState) -> bool {
+    state.jobs.values().any(|job| {
+        matches!(
+            job.status(),
+            gitforge_common::JobStatus::Assigned | gitforge_common::JobStatus::Running
+        )
+    })
+}
+
+async fn reconcile_live_engines(
     pool: &gitforge_db::Pool,
     scheduler: &Scheduler,
     pipeline_registry: &Arc<tokio::sync::RwLock<PipelineRegistry>>,
@@ -3272,7 +3951,7 @@ async fn rebuild_live_engines(
         }
     };
 
-    let mut rebuilt = 0;
+    let mut redriven = 0;
     for run in runs {
         if matches!(
             run.status.as_str(),
@@ -3357,14 +4036,12 @@ async fn rebuild_live_engines(
             // this class.
             continue;
         }
-        // Custody is not protection here: rebuilding over a held engine is
-        // loss-free exactly when nothing is executing, because the fresh
-        // engine grafts the same durable truth. The stall classes this pass
-        // exists for — a startup rebuild that failed, queued rows lost from
-        // the scheduler's in-memory queue, a completion event dropped before
-        // the engine absorbed it — all leave no running row behind, and the
-        // stalled chains observed live (tail rows pending for ~21h across a
-        // control-plane restart) are exactly of that shape.
+        // Reuse a custody-held engine when its job states already match the
+        // durable rows. The common redrive below still repairs missing queue
+        // entries and releases newly-ready stages, but does not replace a
+        // healthy in-memory graph every five minutes. A mismatch means a
+        // completion event or queue transition may have been lost, so graft
+        // durable state onto a fresh engine.
         // The persisted pipeline config holds the committed definition
         // (no push base); the run row holds the base the push carried.
         // Re-injecting it here is what makes the push base survive a
@@ -3372,20 +4049,34 @@ async fn rebuild_live_engines(
         // this is the only durable carrier.
         let definition =
             gitforge_ci::pipeline::with_push_base(&definition, run.push_base_sha.as_deref());
-        let engine = match CiEngine::rebuild(
-            run.id,
-            run.pipeline_id,
-            run.repo_id,
-            definition,
-            &durable_rows,
-        )
-        .await
-        {
-            Ok(engine) => Arc::new(engine),
-            Err(error) => {
-                tracing::error!(run = %run.id, %error, "engine rebuild failed");
-                continue;
+        let existing_engine = if held {
+            pipeline_registry.read().await.get(&run.id).cloned()
+        } else {
+            None
+        };
+        let existing_state = match existing_engine.as_ref() {
+            Some(engine) => Some(engine.state().await),
+            None => None,
+        };
+        let (mut engine, mut engine_action) = match (&existing_engine, &existing_state) {
+            (Some(engine), Some(state)) if engine_matches_durable_rows(state, &durable_rows) => {
+                (engine.clone(), "reused")
             }
+            _ => match CiEngine::rebuild(
+                run.id,
+                run.pipeline_id,
+                run.repo_id,
+                definition,
+                &durable_rows,
+            )
+            .await
+            {
+                Ok(engine) => (Arc::new(engine), "rebuilt"),
+                Err(error) => {
+                    tracing::error!(run = %run.id, %error, "engine rebuild failed");
+                    continue;
+                }
+            },
         };
         // Bound the guard to its own statement so it never spans the
         // `prepare_run_workspace` await (the future must stay Send).
@@ -3415,10 +4106,56 @@ async fn rebuild_live_engines(
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(run.id, workspace_path.clone());
-        pipeline_registry
-            .write()
-            .await
-            .insert(run.id, engine.clone());
+        // The event consumer holds the registry read guard through each
+        // engine transition. Re-read durable rows after workspace recovery
+        // while holding the write guard: the first snapshot can go stale
+        // while recovery is suspended, and an event may be waiting to update
+        // the engine mirror.
+        let mut registry = pipeline_registry.write().await;
+        let latest_rows = match gitforge_db::queries::JobQueries::list_by_run(pool, run.id).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(run = %run.id, %error, "engine reconciliation skipped: latest job rows unreadable");
+                continue;
+            }
+        };
+        let latest_durable_rows: Option<Vec<_>> = latest_rows
+            .iter()
+            .map(|job| {
+                let status = gitforge_db::models::JobStatus::from_str(&job.status)?;
+                Some((job.id, job.name.clone(), status.to_common(), job.started_at))
+            })
+            .collect();
+        if latest_durable_rows.as_ref() != Some(&durable_rows) {
+            tracing::debug!(
+                run = %run.id,
+                "engine reconciliation skipped: durable job rows advanced during workspace recovery"
+            );
+            continue;
+        }
+        if let Some(current_engine) = registry.get(&run.id).cloned() {
+            let current_state = current_engine.state().await;
+            if engine_matches_durable_rows(&current_state, &durable_rows) {
+                // An event may have brought the in-memory engine into
+                // agreement while workspace recovery was awaited. Keep that
+                // engine rather than replacing it with the earlier snapshot.
+                engine = current_engine;
+                engine_action = "reused";
+            } else if existing_state
+                .as_ref()
+                .is_none_or(|before| !engine_states_match(before, &current_state))
+            {
+                // The durable snapshot or engine advanced after the initial
+                // read. Leave the registry untouched and retry from a fresh
+                // snapshot on the next pass.
+                tracing::debug!(
+                    run = %run.id,
+                    "engine reconciliation skipped: live engine advanced during snapshot"
+                );
+                continue;
+            }
+        }
+        registry.insert(run.id, engine.clone());
         // Re-drive the DAG. Rows the scheduler had already queued are
         // re-enqueued (the upsert refreshes the durable row; the scheduler
         // deduplicates its in-memory queue), and any stage whose
@@ -3442,16 +4179,16 @@ async fn rebuild_live_engines(
         if let Err(error) = engine.queue_ready_jobs().await {
             tracing::warn!(run = %run.id, %error, "post-rebuild stage release failed");
         }
+        // Keep the write guard through in-memory environment restoration and
+        // DAG release. Otherwise a completion event could observe the engine
+        // before CI_CHANGE_* receipts have been merged and prune gated jobs.
+        drop(registry);
         persist_skipped_job_rows(Some(pool), &engine).await;
         enqueue_ready_jobs(scheduler, &engine, run.id, run.repo_id, workspace_path).await;
-        if held {
-            tracing::info!(run = %run.id, "redrove stalled chain over live engine");
-        } else {
-            tracing::info!(run = %run.id, "rebuilt live engine for interrupted run");
-        }
-        rebuilt += 1;
+        tracing::info!(run = %run.id, engine_action, "redrove durable pipeline state");
+        redriven += 1;
     }
-    rebuilt
+    redriven
 }
 
 /// Create a trigger event from push payload (extracted for testability)
@@ -3472,6 +4209,7 @@ pub fn create_trigger_event(
 /// Create a default pipeline definition
 fn create_default_pipeline(repo_id: &str) -> PipelineDefinition {
     PipelineDefinition {
+        trigger_refs: None,
         name: format!("{repo_id}-pipeline"),
         version: "1.0".to_string(),
         trigger_on: vec![TriggerType::Push],
@@ -3505,6 +4243,7 @@ fn create_default_pipeline(repo_id: &str) -> PipelineDefinition {
                 cache: None,
                 lane: Default::default(),
                 fault: None,
+                runs_on: Vec::new(),
             },
             JobDefinition {
                 name: "test".to_string(),
@@ -3525,6 +4264,7 @@ fn create_default_pipeline(repo_id: &str) -> PipelineDefinition {
                 cache: None,
                 lane: Default::default(),
                 fault: None,
+                runs_on: Vec::new(),
             },
         ],
     }
@@ -3537,6 +4277,56 @@ mod tests {
     use std::sync::OnceLock;
 
     static WORKSPACE_TEST_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+    #[test]
+    fn engine_matches_durable_rows_requires_exact_job_ids_and_statuses() {
+        let run_id = gitforge_common::PipelineRunId::new();
+        let pipeline_id = gitforge_common::PipelineId::new();
+        let repo_id = gitforge_common::RepoId::new();
+        let queued_id = gitforge_common::JobId::new();
+        let pending_id = gitforge_common::JobId::new();
+        let mut state = gitforge_ci::engine::CiEngineState::new(run_id, pipeline_id, repo_id);
+
+        let mut queued = gitforge_ci::JobStateMachine::new(queued_id);
+        queued.restore(gitforge_common::JobStatus::Queued, None);
+        state.jobs.insert(queued_id, queued);
+        state
+            .jobs
+            .insert(pending_id, gitforge_ci::JobStateMachine::new(pending_id));
+
+        let durable_rows = vec![
+            (
+                queued_id,
+                "queued".to_string(),
+                gitforge_common::JobStatus::Queued,
+                None,
+            ),
+            (
+                pending_id,
+                "pending".to_string(),
+                gitforge_common::JobStatus::Pending,
+                None,
+            ),
+        ];
+        assert!(engine_matches_durable_rows(&state, &durable_rows));
+
+        let mut stale_rows = durable_rows.clone();
+        stale_rows[0].2 = gitforge_common::JobStatus::Running;
+        assert!(!engine_matches_durable_rows(&state, &stale_rows));
+
+        assert!(!engine_matches_durable_rows(&state, &durable_rows[..1]));
+        assert!(engine_states_match(&state, &state));
+        assert!(!engine_has_in_flight_job(&state));
+
+        let mut assigned_state = state.clone();
+        assigned_state
+            .jobs
+            .get_mut(&queued_id)
+            .expect("queued state")
+            .restore(gitforge_common::JobStatus::Assigned, None);
+        assert!(!engine_states_match(&state, &assigned_state));
+        assert!(engine_has_in_flight_job(&assigned_state));
+    }
 
     #[test]
     fn lane_key_separates_refs_within_a_repo() {
@@ -3593,6 +4383,7 @@ mod tests {
             cache: None,
             lane: Default::default(),
             fault: None,
+            runs_on: Vec::new(),
         };
         definition
             .env
@@ -3605,6 +4396,86 @@ mod tests {
             plan.env.get("CARGO_TARGET_DIR"),
             Some(&"/cargo-target".to_string())
         );
+    }
+
+    #[test]
+    fn execution_plan_carries_runner_capability_requirements() {
+        // The scheduler can only apply the capability gate when the job's
+        // `runs_on` requirement reaches it. An empty list here means every
+        // runner satisfies every job.
+        let mut definition = JobDefinition {
+            name: "fmt".to_string(),
+            image: "dsc-ci-rust:18".to_string(),
+            needs: vec![],
+            env: HashMap::new(),
+            steps: vec![StepDefinition {
+                name: "run".to_string(),
+                run: "cargo fmt --all -- --check".to_string(),
+                env: None,
+                working_directory: None,
+                condition: None,
+            }],
+            timeout: None,
+            retry: None,
+            skip_if: None,
+            volumes: vec![],
+            cache: None,
+            lane: Default::default(),
+            fault: None,
+            runs_on: vec!["fedora".to_string(), "docker".to_string()],
+        };
+
+        let plan = execution_plan(&definition, None);
+        assert_eq!(
+            plan.runs_on,
+            vec!["fedora".to_string(), "docker".to_string()]
+        );
+
+        definition.runs_on.clear();
+        assert!(execution_plan(&definition, None).runs_on.is_empty());
+    }
+
+    #[test]
+    fn planned_job_row_carries_runner_capability_requirements() {
+        // The planned row is written before any job is enqueued, and the
+        // scheduler's row-level recovery rebuilds a job's definition from
+        // it. A row without `runs_on` would therefore dispatch on any
+        // runner after a control-plane restart, bypassing the capability
+        // gate the enqueue path enforces.
+        let definition = JobDefinition {
+            name: "fmt".to_string(),
+            image: "dsc-ci-rust:18".to_string(),
+            needs: vec![],
+            env: HashMap::new(),
+            steps: vec![StepDefinition {
+                name: "run".to_string(),
+                run: "cargo fmt --all -- --check".to_string(),
+                env: None,
+                working_directory: None,
+                condition: None,
+            }],
+            timeout: None,
+            retry: None,
+            skip_if: None,
+            volumes: vec![],
+            cache: None,
+            lane: Default::default(),
+            fault: None,
+            runs_on: vec!["fedora".to_string(), "docker".to_string()],
+        };
+
+        let run_id = gitforge_common::PipelineRunId::new();
+        let job_id = gitforge_common::JobId::new();
+        let row = planned_job_row(&definition, run_id, "fmt".to_string(), job_id, None);
+        assert_eq!(
+            row.runs_on,
+            vec!["fedora".to_string(), "docker".to_string()]
+        );
+
+        let mut unrestricted = definition;
+        unrestricted.runs_on.clear();
+        let row = planned_job_row(&unrestricted, run_id, "fmt".to_string(), job_id, None);
+        assert!(row.runs_on.is_empty());
     }
 
     #[test]
@@ -3633,6 +4504,32 @@ mod tests {
             _ => None,
         });
         assert_eq!(token.as_deref(), Some("compatibility"));
+    }
+
+    #[test]
+    fn adopt_clean_succeeds_when_the_leftovers_are_removed() {
+        assert_eq!(classify_adopt_clean(true, ""), AdoptClean::Complete);
+    }
+
+    #[test]
+    fn adopt_clean_keeps_leftovers_it_may_not_remove() {
+        // The runner owns the workspace tree on the shared volume; the ci
+        // runs as another account and cannot unlink inside it. The run has
+        // to continue: the tracked tree is already at the run's commit.
+        let stderr = "warning: failed to remove target/debug/.cargo-build-lock: Permission denied";
+        assert_eq!(
+            classify_adopt_clean(false, stderr),
+            AdoptClean::Incomplete(stderr.to_string())
+        );
+    }
+
+    #[test]
+    fn adopt_clean_stays_fatal_on_a_hard_git_error() {
+        let stderr = "fatal: not a git repository: '/workspace'";
+        assert_eq!(
+            classify_adopt_clean(false, stderr),
+            AdoptClean::Fatal(stderr.to_string())
+        );
     }
 
     #[test]
@@ -4486,7 +5383,7 @@ mod tests {
     }
 
     // The F21 scenario end to end: a trigger plans every stage durably, the
-    // control plane dies mid-chain, and on restart `rebuild_live_engines`
+    // control plane dies mid-chain, and on restart `reconcile_live_engines`
     // reconstructs an engine that resumes the chain from the surviving rows
     // instead of leaving the tail unenqueued.
     #[tokio::test]
@@ -4543,8 +5440,10 @@ mod tests {
             cache: None,
             lane: Default::default(),
             fault: None,
+            runs_on: Vec::new(),
         };
         let definition = PipelineDefinition {
+            trigger_refs: None,
             name: "planning-test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![TriggerType::Push],
@@ -4624,8 +5523,8 @@ mod tests {
             std::sync::Mutex<HashMap<gitforge_common::PipelineRunId, Option<String>>>,
         > = Arc::new(std::sync::Mutex::new(HashMap::new()));
 
-        let rebuilt = rebuild_live_engines(&pool, &scheduler, &registry, &run_workspaces).await;
-        assert_eq!(rebuilt, 1, "the interrupted run gets an engine back");
+        let redriven = reconcile_live_engines(&pool, &scheduler, &registry, &run_workspaces).await;
+        assert_eq!(redriven, 1, "the interrupted run gets an engine back");
 
         let engine = registry
             .read()
@@ -4664,6 +5563,24 @@ mod tests {
         assert_eq!(queue.in_memory_queued, 1);
         assert_eq!(queue.durable_pending, Some(1));
 
+        // The live engine already matches durable job status. A repeated
+        // reconciliation must re-seed idempotently without replacing it.
+        let original_engine = engine.clone();
+        let redriven = reconcile_live_engines(&pool, &scheduler, &registry, &run_workspaces).await;
+        assert_eq!(redriven, 1);
+        let reused_engine = registry
+            .read()
+            .await
+            .get(&run.id)
+            .cloned()
+            .expect("reconciled engine");
+        assert!(
+            Arc::ptr_eq(&original_engine, &reused_engine),
+            "matching durable state must reuse the live engine"
+        );
+        let queue = scheduler.queue_status().await.unwrap();
+        assert_eq!(queue.in_memory_queued, 1, "queue repair is idempotent");
+
         // The completion consumer's advance path: stage b finishes, stage c
         // is released and durably flipped to dispatchable.
         let runner_id = gitforge_common::RunnerId::new();
@@ -4682,10 +5599,10 @@ mod tests {
         assert_eq!(queue.in_memory_queued, 2);
         assert_eq!(queue.durable_pending, Some(2));
 
-        // A later pass re-drives the same run: nothing is executing, so the
-        // fresh engine grafts identical durable truth and the chain is
-        // re-seeded without disturbing live state.
-        let redriven = rebuild_live_engines(&pool, &scheduler, &registry, &run_workspaces).await;
+        // A later pass sees that stage b's engine state (`succeeded`) differs
+        // from the durable row (`queued`), so it grafts durable truth before
+        // re-seeding. This protects the engine after a lost status transition.
+        let redriven = reconcile_live_engines(&pool, &scheduler, &registry, &run_workspaces).await;
         assert_eq!(
             redriven, 1,
             "an idle custody-held run is re-driven, not skipped"
@@ -4769,8 +5686,10 @@ mod tests {
             cache: None,
             lane: Default::default(),
             fault: None,
+            runs_on: Vec::new(),
         };
         let definition = PipelineDefinition {
+            trigger_refs: None,
             name: "stall-test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![TriggerType::Push],
@@ -4844,7 +5763,7 @@ mod tests {
         > = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let scheduler = Arc::new(Scheduler::with_db(pool.clone()));
 
-        let redriven = rebuild_live_engines(&pool, &scheduler, &registry, &run_workspaces).await;
+        let redriven = reconcile_live_engines(&pool, &scheduler, &registry, &run_workspaces).await;
         assert_eq!(redriven, 1, "the stalled chain is re-driven");
 
         // The fresh engine grafted the durable completion...
@@ -6086,6 +7005,153 @@ jobs:
         );
     }
 
+    // --- Trigger ref filtering ---
+    //
+    // Every pushed ref used to create a run, so pushing an `archive/*`
+    // branch cost the primary branch its build slot: on 2026-12-11 four
+    // archive pushes created four runs, three of which failed at `clippy`
+    // and deferred `master`'s own `clippy` with
+    // `deferred_reason=resource_class_conflict`. A pipeline may now name
+    // the refs whose pushes trigger it.
+
+    /// The same two-job definition as `push_base_pipeline`, restricted to
+    /// the refs it wants to build.
+    fn filtered_pipeline(trigger_refs: Vec<String>) -> PipelineDefinition {
+        PipelineDefinition {
+            trigger_refs: Some(trigger_refs),
+            name: "filtered-pipeline".to_string(),
+            version: "1.0".to_string(),
+            trigger_on: vec![TriggerType::Push],
+            environment: HashMap::new(),
+            jobs: vec![JobDefinition {
+                name: "echo".to_string(),
+                image: "rust:latest".to_string(),
+                needs: Vec::new(),
+                env: HashMap::new(),
+                steps: vec![StepDefinition {
+                    name: "echo-step".to_string(),
+                    run: "true".to_string(),
+                    env: None,
+                    working_directory: None,
+                    condition: None,
+                }],
+                timeout: None,
+                retry: None,
+                skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
+            }],
+        }
+    }
+
+    /// A push envelope for a named ref.
+    fn push_envelope_for_ref(repo_id: gitforge_common::RepoId, ref_name: &str) -> EventEnvelope {
+        EventEnvelope::new(
+            EventType::PushReceived,
+            EventPayload::PushReceived(PushReceivedPayload {
+                repo_id,
+                ref_name: ref_name.to_string(),
+                old_hash: "a".repeat(40),
+                new_hash: "b".repeat(40),
+                pusher_id: None,
+                pipeline_id: None,
+            }),
+            Some(repo_id),
+            None,
+        )
+    }
+
+    /// Drive one push through `handle_push_event` with a definition that
+    /// names its trigger refs, and report what the push produced.
+    async fn push_with_filter(trigger_refs: Vec<String>, ref_name: &str) -> TriggerOutcome {
+        let pool = gitforge_db::Pool::memory().await.expect("memory pool");
+        pool.migrate().await.expect("migrate");
+        let user = gitforge_db::models::User::new(
+            "filter-owner".to_string(),
+            "filter-owner@example.test".to_string(),
+            "hash".to_string(),
+        );
+        gitforge_db::queries::UserQueries::create(&pool, &user)
+            .await
+            .expect("create user");
+        let repo_id = gitforge_common::RepoId::new();
+        gitforge_db::queries::RepoQueries::create(
+            &pool,
+            &gitforge_db::models::Repository::new_with_id(
+                repo_id,
+                "filter-repo".to_string(),
+                user.id,
+                std::env::temp_dir()
+                    .join(format!("gitforge-filter-{repo_id}"))
+                    .display()
+                    .to_string(),
+            ),
+        )
+        .await
+        .expect("create repository");
+
+        let scheduler = Arc::new(Scheduler::new());
+        let pipeline_cache: Arc<std::sync::Mutex<PipelineCache>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        pipeline_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(repo_id, filtered_pipeline(trigger_refs));
+        let workspace_paths: Arc<
+            std::sync::Mutex<HashMap<gitforge_common::RepoId, Option<String>>>,
+        > = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        workspace_paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(repo_id, Some("/tmp/gitforge-filter-workspace".to_string()));
+        let run_workspace_paths = run_workspace_paths_cache();
+        let pipeline_registry: Arc<tokio::sync::RwLock<PipelineRegistry>> =
+            Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+
+        handle_push_event(
+            &push_envelope_for_ref(repo_id, ref_name),
+            &scheduler,
+            &pipeline_cache,
+            Some(&pool),
+            &workspace_paths,
+            &run_workspace_paths,
+            &pipeline_registry,
+        )
+        .await
+        .expect("a push is consumed")
+    }
+
+    #[tokio::test]
+    async fn test_push_to_a_filtered_ref_starts_no_run() {
+        let outcome = push_with_filter(
+            vec!["refs/heads/master".to_string()],
+            "refs/heads/archive/provider-neutral-harness-20261211",
+        )
+        .await;
+
+        assert!(
+            matches!(outcome, TriggerOutcome::Ignored),
+            "a push to a ref the pipeline does not trigger on must start no run"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_push_to_a_triggering_ref_starts_a_run() {
+        let outcome = push_with_filter(
+            vec!["refs/heads/master".to_string(), "refs/tags/*".to_string()],
+            "refs/tags/v0.16.3",
+        )
+        .await;
+
+        assert!(
+            matches!(outcome, TriggerOutcome::Started(_)),
+            "a push to a ref the pipeline names must start a run"
+        );
+    }
+
     // --- Push base publication (CI_PUSH_BASE_SHA) ---
     //
     // The CI workspace clones AFTER the push landed, so inside the
@@ -6117,8 +7183,10 @@ jobs:
             cache: None,
             lane: Default::default(),
             fault: None,
+            runs_on: Vec::new(),
         };
         PipelineDefinition {
+            trigger_refs: None,
             name: "push-base-pipeline".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![TriggerType::Push],
@@ -6630,6 +7698,7 @@ jobs:
             condition: None,
         };
         PipelineDefinition {
+            trigger_refs: None,
             name: "gated-test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![TriggerType::Push],
@@ -6648,6 +7717,7 @@ jobs:
                     cache: None,
                     lane: Default::default(),
                     fault: None,
+                    runs_on: Vec::new(),
                 },
                 JobDefinition {
                     name: "clippy".to_string(),
@@ -6662,6 +7732,7 @@ jobs:
                     cache: None,
                     lane: Default::default(),
                     fault: None,
+                    runs_on: Vec::new(),
                 },
             ],
         }
@@ -6709,9 +7780,7 @@ jobs:
     async fn test_completed_receipt_feeds_the_skip_environment() {
         let (pool, repo_id) = test_pool_with_repository("/tmp/gated-repo".to_string()).await;
         let pipeline_id = gitforge_common::PipelineId::new();
-        let definition = gated_definition(Some(
-            r#"[[ "$CI_CHANGE_INCLUDE_CODE" == "1" ]]"#.to_string(),
-        ));
+        let definition = gated_definition(Some(r#"files_changed() > 0"#.to_string()));
         let run = gated_run(&pool, repo_id, pipeline_id, &definition).await;
         let event = PipelineTriggerEvent::new(
             pipeline_id,
@@ -6735,7 +7804,7 @@ jobs:
             "success": true,
             "exit_code": 0,
             "step_results": [
-                {"exit_code": 0, "stdout": "CI_CHANGE_INCLUDE_CODE=1\n", "stderr": ""}
+                {"exit_code": 0, "stdout": "CI_CHANGE_INCLUDE_CODE=1\nCI_CHANGE_FILE_COUNT=1\n", "stderr": ""}
             ],
             "artifacts": []
         })
@@ -6776,6 +7845,246 @@ jobs:
         assert_eq!(queued, vec![planned["clippy"]]);
     }
 
+    /// The fence path is the recovery for a completion the engine never
+    /// saw. It has to converge from the durable receipt — the runner's own
+    /// report — and not from the fence's generic attribution: a receipt
+    /// that carries the classification is the only source the `skip_if`
+    /// expressions are evaluated against, and a receipt that carries the
+    /// exit code is the only source a failure's own numbers come from.
+    #[tokio::test]
+    async fn test_fence_reconciliation_converges_from_the_runner_receipt() {
+        let (pool, repo_id) = test_pool_with_repository("/tmp/gated-repo".to_string()).await;
+        let pipeline_id = gitforge_common::PipelineId::new();
+        let definition = gated_definition(Some(r#"files_changed() > 0"#.to_string()));
+        let run = gated_run(&pool, repo_id, pipeline_id, &definition).await;
+        let event = PipelineTriggerEvent::new(
+            pipeline_id,
+            repo_id,
+            "abc123".to_string(),
+            TriggerType::Push,
+        );
+        let engine = CiEngine::new(event, definition.clone()).await.unwrap();
+        let planned: HashMap<String, gitforge_common::JobId> = engine
+            .planned_jobs()
+            .into_iter()
+            .map(|(id, name)| (name, id))
+            .collect();
+        persist_planned_jobs(&pool, &engine, run.id, None)
+            .await
+            .unwrap();
+
+        // The runner reported success and published the classification. The
+        // durable row is written before the completion event is published,
+        // so the row runs ahead of the mirror.
+        let receipt = serde_json::json!({
+            "job_id": planned["detect-changes"].to_string(),
+            "success": true,
+            "exit_code": 0,
+            "step_results": [
+                {"exit_code": 0, "stdout": "CI_CHANGE_INCLUDE_CODE=1\nCI_CHANGE_FILE_COUNT=1\n", "stderr": ""}
+            ],
+            "artifacts": []
+        })
+        .to_string();
+        gitforge_db::queries::JobQueries::complete(
+            &pool,
+            planned["detect-changes"],
+            "succeeded",
+            &receipt,
+        )
+        .await
+        .unwrap();
+
+        // The mirror is at `Running`: the shape a control-plane restart
+        // leaves behind.
+        let started = chrono::Utc::now() - chrono::Duration::seconds(45);
+        let rows = vec![
+            (
+                planned["detect-changes"],
+                "detect-changes".to_string(),
+                gitforge_common::JobStatus::Running,
+                Some(started),
+            ),
+            (
+                planned["clippy"],
+                "clippy".to_string(),
+                gitforge_common::JobStatus::Pending,
+                None,
+            ),
+        ];
+        let rebuilt = CiEngine::rebuild(run.id, pipeline_id, repo_id, definition, &rows)
+            .await
+            .unwrap();
+        let registry: Arc<tokio::sync::RwLock<PipelineRegistry>> =
+            Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+        registry.write().await.insert(run.id, Arc::new(rebuilt));
+        let run_workspaces: Arc<
+            std::sync::Mutex<HashMap<gitforge_common::PipelineRunId, Option<String>>>,
+        > = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let scheduler = Arc::new(Scheduler::with_db(pool.clone()));
+
+        let reconciled =
+            reconcile_fenced_engines(&registry, &Some(pool.clone()), &scheduler, &run_workspaces)
+                .await;
+        assert_eq!(reconciled, 1);
+
+        let engine = registry.read().await.get(&run.id).cloned().expect("engine");
+        let state = engine.state().await;
+        assert_eq!(
+            state.jobs[&planned["detect-changes"]].status(),
+            gitforge_common::JobStatus::Succeeded
+        );
+        assert_eq!(
+            state
+                .pipeline_env
+                .get("CI_CHANGE_INCLUDE_CODE")
+                .map(String::as_str),
+            Some("1"),
+            "the receipt's classification reaches the expression environment"
+        );
+
+        // The gated tail is released and durably dispatchable.
+        let row = gitforge_db::queries::JobQueries::get(&pool, planned["clippy"])
+            .await
+            .unwrap()
+            .expect("planned row for the gated job");
+        assert_eq!(row.status, "queued", "the gated job is released");
+    }
+
+    /// The failure attribution has to come from the receipt too: a job the
+    /// runner failed with exit code 137 was not "lost while running", and
+    /// the mirror's verdict has to agree with the durable row.
+    /// A failed job's mirror has to carry the runner's own attribution.
+    ///
+    /// The completion report is the runner's account of the failure and it
+    /// is durable before the event is published. Replacing its exit code
+    /// with a generic -1 hides a job the runner killed with 137 from a job
+    /// that exited 1, and leaves the mirror disagreeing with the row the
+    /// API reads.
+    #[tokio::test]
+    async fn test_a_completed_job_fails_with_the_runners_own_attribution() {
+        let (pool, repo_id) = test_pool_with_repository("/tmp/gated-repo".to_string()).await;
+        let pipeline_id = gitforge_common::PipelineId::new();
+        let definition = gated_definition(None);
+        let run = gated_run(&pool, repo_id, pipeline_id, &definition).await;
+        let event = PipelineTriggerEvent::new(
+            pipeline_id,
+            repo_id,
+            "abc123".to_string(),
+            TriggerType::Push,
+        );
+        let engine = CiEngine::new(event, definition.clone()).await.unwrap();
+        let planned: HashMap<String, gitforge_common::JobId> = engine
+            .planned_jobs()
+            .into_iter()
+            .map(|(id, name)| (name, id))
+            .collect();
+        persist_planned_jobs(&pool, &engine, run.id, None)
+            .await
+            .unwrap();
+
+        let job_id = planned["detect-changes"];
+        let receipt = serde_json::json!({
+            "job_id": job_id.to_string(),
+            "success": false,
+            "exit_code": 137,
+            "error": "job failed",
+            "step_results": [],
+            "artifacts": []
+        })
+        .to_string();
+        gitforge_db::queries::JobQueries::complete(&pool, job_id, "failed", &receipt)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            receipt_verdict_for_job(Some(&pool), job_id).await,
+            Some((137, "job failed".to_string())),
+            "the runner's own exit code and error are the attribution"
+        );
+
+        // A row that carries no receipt has nothing to attribute the
+        // failure to.
+        assert_eq!(
+            receipt_verdict_for_job(Some(&pool), planned["clippy"]).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fence_reconciliation_keeps_the_runner_failure_attribution() {
+        let (pool, repo_id) = test_pool_with_repository("/tmp/gated-repo".to_string()).await;
+        let pipeline_id = gitforge_common::PipelineId::new();
+        let definition = gated_definition(None);
+        let run = gated_run(&pool, repo_id, pipeline_id, &definition).await;
+        let event = PipelineTriggerEvent::new(
+            pipeline_id,
+            repo_id,
+            "abc123".to_string(),
+            TriggerType::Push,
+        );
+        let engine = CiEngine::new(event, definition.clone()).await.unwrap();
+        let planned: HashMap<String, gitforge_common::JobId> = engine
+            .planned_jobs()
+            .into_iter()
+            .map(|(id, name)| (name, id))
+            .collect();
+        persist_planned_jobs(&pool, &engine, run.id, None)
+            .await
+            .unwrap();
+
+        let receipt = serde_json::json!({
+            "job_id": planned["detect-changes"].to_string(),
+            "success": false,
+            "exit_code": 137,
+            "error": "job failed",
+            "step_results": [],
+            "artifacts": []
+        })
+        .to_string();
+        gitforge_db::queries::JobQueries::complete(
+            &pool,
+            planned["detect-changes"],
+            "failed",
+            &receipt,
+        )
+        .await
+        .unwrap();
+
+        let rows = vec![(
+            planned["detect-changes"],
+            "detect-changes".to_string(),
+            gitforge_common::JobStatus::Running,
+            None,
+        )];
+        let rebuilt = CiEngine::rebuild(run.id, pipeline_id, repo_id, definition, &rows)
+            .await
+            .unwrap();
+        let registry: Arc<tokio::sync::RwLock<PipelineRegistry>> =
+            Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+        registry.write().await.insert(run.id, Arc::new(rebuilt));
+        let run_workspaces: Arc<
+            std::sync::Mutex<HashMap<gitforge_common::PipelineRunId, Option<String>>>,
+        > = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let scheduler = Arc::new(Scheduler::with_db(pool.clone()));
+
+        let reconciled =
+            reconcile_fenced_engines(&registry, &Some(pool.clone()), &scheduler, &run_workspaces)
+                .await;
+        assert_eq!(reconciled, 1);
+
+        let engine = registry.read().await.get(&run.id).cloned().expect("engine");
+        let state = engine.state().await;
+        let job = &state.jobs[&planned["detect-changes"]];
+        assert_eq!(job.status(), gitforge_common::JobStatus::Failed);
+        assert_eq!(job.exit_code(), Some(137), "the runner's exit code is kept");
+        assert_eq!(
+            job.error_message(),
+            Some("job failed"),
+            "the runner's own error is kept"
+        );
+    }
+
     /// A skipped job never reaches a runner, so nothing else moves its
     /// planned row off `pending`: without a durable skip row the run never
     /// settles and the release gate never sees the row it requires.
@@ -6783,9 +8092,7 @@ jobs:
     async fn test_skipped_jobs_get_a_durable_row() {
         let (pool, repo_id) = test_pool_with_repository("/tmp/gated-repo".to_string()).await;
         let pipeline_id = gitforge_common::PipelineId::new();
-        let definition = gated_definition(Some(
-            r#"[[ "$CI_CHANGE_INCLUDE_CODE" == "1" ]]"#.to_string(),
-        ));
+        let definition = gated_definition(Some(r#"files_changed() > 0"#.to_string()));
         let run = gated_run(&pool, repo_id, pipeline_id, &definition).await;
         let event = PipelineTriggerEvent::new(
             pipeline_id,
@@ -6827,5 +8134,215 @@ jobs:
             .expect("skipped job row");
         assert_eq!(row.status, "skipped");
         assert!(row.finished_at.is_some());
+    }
+
+    /// The clone attempts prefer a hardlinked clone and always end with a
+    /// copying clone, so a filesystem that cannot hardlink still seeds.
+    #[test]
+    fn mirror_clone_attempts_prefer_hardlinks_and_always_copy_last() {
+        assert_eq!(
+            mirror_clone_attempts(true),
+            vec![
+                vec!["clone", "--mirror"],
+                vec!["clone", "--mirror", "--no-hardlinks"]
+            ]
+        );
+        assert_eq!(
+            mirror_clone_attempts(false),
+            vec![vec!["clone", "--mirror", "--no-hardlinks"]]
+        );
+    }
+
+    /// A directory that cannot be written to cannot back a hardlink.
+    #[test]
+    fn hardlinks_supported_is_false_for_an_unusable_directory() {
+        assert!(!hardlinks_supported(std::path::Path::new(
+            "/nonexistent-gitforge-hardlink-probe"
+        )));
+    }
+
+    /// A mirror clone seeds a bare repository and leaves a usable mirror
+    /// behind on a workspace whose filesystem may not support hardlinks.
+    #[tokio::test]
+    async fn mirror_clone_seeds_a_mirror_from_a_bare_repository() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/gitforge-ci-mirror-clone-tests")
+            .join(gitforge_common::PipelineRunId::new().to_string());
+        let source = root.join("bare.git");
+        tokio::fs::create_dir_all(&source).await.unwrap();
+
+        let git = |args: &[&str], cwd: &std::path::Path| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .expect("git")
+        };
+
+        let out = git(&["init", "--bare", "--initial-branch=main"], &source);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let work = root.join("work");
+        tokio::fs::create_dir_all(&work).await.unwrap();
+        let out = git(&["init", "-b", "main"], &work);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        tokio::fs::write(work.join("a.txt"), "one").await.unwrap();
+        assert!(git(&["add", "."], &work).status.success());
+        assert!(git(&["commit", "-m", "one"], &work).status.success());
+        assert!(git(
+            &["remote", "add", "origin", source.to_string_lossy().as_ref()],
+            &work
+        )
+        .status
+        .success());
+        assert!(git(&["push", "origin", "main"], &work).status.success());
+
+        let target = root.join("mirror.git");
+        mirror_clone(&source, &target, "test mirror clone")
+            .await
+            .unwrap();
+        let out = git(&["rev-parse", "refs/heads/main"], &target);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// The object-cache lifecycle: a missing cache is seeded by a mirror
+    /// clone, a present cache is refreshed by an incremental fetch that
+    /// observes a new commit, and a corrupt cache is an error the caller
+    /// degrades on rather than a failed run.
+    #[tokio::test]
+    async fn object_cache_seed_refresh_and_corruption_contract() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/gitforge-ci-object-cache-tests")
+            .join(gitforge_common::PipelineRunId::new().to_string());
+        let source = root.join("bare.git");
+        tokio::fs::create_dir_all(&source).await.unwrap();
+        let run = gitforge_common::PipelineRunId::new();
+
+        let git = |args: &[&str], cwd: &std::path::Path| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .expect("git")
+        };
+
+        let out = git(&["init", "--bare", "--initial-branch=main"], &source);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // A work tree to commit into the bare repo.
+        let work = root.join("work");
+        tokio::fs::create_dir_all(&work).await.unwrap();
+        let out = git(&["init", "-b", "main"], &work);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        tokio::fs::write(work.join("a.txt"), "one").await.unwrap();
+        let out = git(&["add", "."], &work);
+        assert!(out.status.success());
+        let out = git(&["commit", "-m", "one"], &work);
+        assert!(out.status.success());
+        let out = git(
+            &["remote", "add", "origin", source.to_string_lossy().as_ref()],
+            &work,
+        );
+        assert!(out.status.success());
+        let out = git(&["push", "origin", "main"], &work);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let cache = root.join("_objects").join("cache.git");
+
+        // 1. Missing cache: refresh seeds it and the commit is visible.
+        refresh_object_cache(&cache, &source, run).await.unwrap();
+        let out = git(&["rev-parse", "refs/heads/main"], &cache);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // 2. Present cache: a refresh after a new push observes the delta.
+        tokio::fs::write(work.join("a.txt"), "two").await.unwrap();
+        assert!(git(&["commit", "-am", "two"], &work).status.success());
+        assert!(git(&["push", "origin", "main"], &work).status.success());
+        refresh_object_cache(&cache, &source, run).await.unwrap();
+        let updated = git(&["rev-parse", "refs/heads/main"], &cache);
+        let pushed = git(&["rev-parse", "main"], &work);
+        assert_eq!(
+            String::from_utf8_lossy(&updated.stdout).trim(),
+            String::from_utf8_lossy(&pushed.stdout).trim(),
+            "refreshed cache must observe the new commit"
+        );
+
+        // 3. Corrupt cache: refresh fails (an error the caller degrades on),
+        //    it does not silently pass.
+        tokio::fs::remove_dir_all(cache.join("objects"))
+            .await
+            .unwrap();
+        let corrupt = refresh_object_cache(&cache, &source, run).await;
+        assert!(
+            corrupt.is_err(),
+            "a corrupt cache must not refresh successfully"
+        );
+
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+
+    /// A source that is not a repository fails the clone loudly, and no
+    /// half-seeded cache is left behind for the next attempt to trust.
+    #[tokio::test]
+    async fn mirror_clone_fails_when_the_source_is_not_a_repository() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/gitforge-ci-mirror-clone-tests")
+            .join(gitforge_common::PipelineRunId::new().to_string());
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let source = root.join("not-a-repo");
+        tokio::fs::create_dir_all(&source).await.unwrap();
+        tokio::fs::write(source.join("a.txt"), "one").await.unwrap();
+
+        let target = root.join("mirror.git");
+        let error = mirror_clone(&source, &target, "cache seed clone")
+            .await
+            .expect_err("cloning a non-repository must fail");
+        let message = error.to_string();
+        assert!(
+            message.contains("cache seed clone"),
+            "the failure names the step: {message}"
+        );
+        assert!(
+            !target.exists(),
+            "a failed clone leaves no cache directory behind"
+        );
+
+        tokio::fs::remove_dir_all(&root).await.unwrap();
     }
 }

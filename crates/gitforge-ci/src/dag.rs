@@ -18,6 +18,8 @@ pub struct JobNode {
 pub struct JobGraph {
     pub nodes: Vec<JobNode>,
     pub run_id: PipelineRunId,
+    /// Reverse adjacency index: JobId -> list of JobIds that depend on it
+    pub children: HashMap<JobId, Vec<JobId>>,
 }
 
 impl JobGraph {
@@ -185,13 +187,36 @@ impl DagBuilder {
             node.dependencies = dep_ids;
         }
 
-        let graph = JobGraph { nodes, run_id };
+        // Build reverse adjacency index (children map) for O(1) dependant lookups.
+        // Also populate children for each node during construction.
+        let mut children: HashMap<JobId, Vec<JobId>> = HashMap::new();
+        for node in &nodes {
+            for dep_id in &node.dependencies {
+                children.entry(*dep_id).or_default().push(node.id);
+            }
+        }
+
+        let graph = JobGraph {
+            nodes,
+            run_id,
+            children,
+        };
 
         // Validate no cycles
         if graph.has_cycle() {
             return Err(gitforge_common::Error::invalid_input(
                 "pipeline contains circular dependencies",
             ));
+        }
+
+        // Cap pipeline depth to prevent DoS from deeply-nested DAGs.
+        // A 1000-deep pipeline with fan-out would create millions of jobs.
+        const MAX_PIPELINE_DEPTH: usize = 100;
+        let depth = Self::max_depth(&graph);
+        if depth > MAX_PIPELINE_DEPTH {
+            return Err(gitforge_common::Error::invalid_input(format!(
+                "pipeline depth {depth} exceeds limit of {MAX_PIPELINE_DEPTH}",
+            )));
         }
 
         Ok(graph)
@@ -261,12 +286,13 @@ mod tests {
                 condition: None,
             }],
             timeout: None,
-            retry: None,
             skip_if: None,
             volumes: Vec::new(),
             cache: None,
             lane: Default::default(),
+            retry: None,
             fault: None,
+            runs_on: Vec::new(),
         }
     }
 
@@ -276,6 +302,7 @@ mod tests {
         job.cache = Some(gitforge_common::JobCache::default());
 
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -300,6 +327,7 @@ mod tests {
     #[test]
     fn test_build_simple_dag() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -329,6 +357,7 @@ mod tests {
         job.env.insert("CI_JOB_ONLY".to_string(), "job".to_string());
 
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -360,6 +389,7 @@ mod tests {
         // map, so the DAG builder is what carries it into every job — a
         // job that never receives it cannot diff against the push.
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -394,6 +424,7 @@ mod tests {
         ];
 
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -412,6 +443,7 @@ mod tests {
     #[test]
     fn test_reject_missing_dependency() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -427,6 +459,7 @@ mod tests {
     #[test]
     fn test_reject_duplicate_job_name() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -442,6 +475,7 @@ mod tests {
     #[test]
     fn test_topological_order() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -480,6 +514,7 @@ mod tests {
     #[test]
     fn test_max_depth_single_job() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -495,6 +530,7 @@ mod tests {
     #[test]
     fn test_max_depth_nested() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -516,6 +552,7 @@ mod tests {
     #[test]
     fn test_get_by_name_found() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -531,6 +568,7 @@ mod tests {
     #[test]
     fn test_get_by_name_not_found() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -546,6 +584,7 @@ mod tests {
     #[test]
     fn test_dependents() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -570,6 +609,7 @@ mod tests {
     #[test]
     fn test_dependents_none() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -589,6 +629,7 @@ mod tests {
     #[test]
     fn test_entry_points() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -607,6 +648,7 @@ mod tests {
     #[test]
     fn test_multiple_entry_points() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -631,6 +673,7 @@ mod tests {
     #[test]
     fn test_get_node_by_id() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
@@ -650,6 +693,7 @@ mod tests {
     #[test]
     fn test_get_node_by_id_not_found() {
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![],
