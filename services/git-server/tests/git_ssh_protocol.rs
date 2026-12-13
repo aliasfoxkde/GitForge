@@ -245,11 +245,18 @@ async fn spawn_server() -> TestServer {
         .env("DATABASE_URL", format!("sqlite:{}", db_path.display()))
         .env("GITFORGE_SSH_HOST_KEY", &host_key_path)
         .env("RUST_LOG", "debug")
+        // The server log belongs to this test's own temporary directory.
+        // A fixed host path is wrong twice over: it depends on a location
+        // outside the test's control being writable on the build host (the
+        // old "/var/tmp/ssh-server.log" failed there with ENOENT on
+        // 2026-12-12), and two File::create calls on one path give the
+        // child stdout and stderr the same file, so the two streams
+        // truncate and interleave in each other.
         .stdout(Stdio::from(
-            std::fs::File::create("/var/tmp/ssh-server.log").unwrap(),
+            std::fs::File::create(base.join("ssh-server.stdout.log")).unwrap(),
         ))
         .stderr(Stdio::from(
-            std::fs::File::create("/var/tmp/ssh-server.log").unwrap(),
+            std::fs::File::create(base.join("ssh-server.stderr.log")).unwrap(),
         ))
         .spawn()
         .expect("spawn git-server binary");
