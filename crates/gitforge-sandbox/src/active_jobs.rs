@@ -31,12 +31,33 @@ use tokio::sync::{Mutex, MutexGuard};
 #[derive(Clone, Default)]
 pub struct ActiveJobRegistry {
     inner: Arc<Mutex<HashSet<String>>>,
+    /// Optional local admission bound, mirroring the runner's advertised
+    /// capacity. `None` keeps the registry unbounded (reconciler, tests).
+    capacity: Option<usize>,
 }
 
 impl ActiveJobRegistry {
     /// Build an empty registry.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Build a registry that admits at most `capacity` concurrent jobs. This
+    /// is the runner's local admission bound: the scheduler's accounting is
+    /// not authoritative for a stale or over-assigning control plane.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HashSet::new())),
+            capacity: Some(capacity),
+        }
+    }
+
+    /// True when the configured local capacity is fully occupied.
+    pub async fn is_at_capacity(&self) -> bool {
+        let Some(capacity) = self.capacity else {
+            return false;
+        };
+        self.inner.lock().await.len() >= capacity
     }
 
     /// Acquire the registry's lock. Used by the reconciler to hold the lock
@@ -58,6 +79,13 @@ impl ActiveJobRegistry {
     /// it was already active.
     pub async fn try_claim(&self, job_id: &str) -> bool {
         let mut guard = self.inner.lock().await;
+        if !guard.contains(job_id)
+            && self
+                .capacity
+                .is_some_and(|capacity| guard.len() >= capacity)
+        {
+            return false;
+        }
         guard.insert(job_id.to_string())
     }
 
@@ -194,5 +222,19 @@ mod tests {
     async fn release_returns_false_when_unknown() {
         let registry = ActiveJobRegistry::new();
         assert!(!registry.release("not-a-job").await);
+    }
+
+    #[tokio::test]
+    async fn capacity_bounds_new_claims() {
+        let registry = ActiveJobRegistry::with_capacity(1);
+        assert!(registry.try_claim("a").await);
+        assert!(
+            !registry.try_claim("b").await,
+            "a second job must not exceed local capacity"
+        );
+        assert!(registry.is_at_capacity().await);
+        assert!(registry.release("a").await);
+        assert!(!registry.is_at_capacity().await);
+        assert!(registry.try_claim("b").await);
     }
 }

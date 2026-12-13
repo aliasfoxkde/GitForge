@@ -26,9 +26,11 @@ use gitforge_metrics::Metrics;
 use gitforge_process::{create_shutdown_flag, spawn_shutdown_handler, wait_for_shutdown};
 use gitforge_scheduler::{
     assigner::{job_fence_grace_secs_from_env, JobExecutionDefinition, DEFAULT_JOB_TIMEOUT_SECS},
-    create_state_with_artifact_storage, scheduler_routes, Scheduler, SchedulerEvent,
+    create_state_with_artifact_storage,
+    io_pressure::HostIoPressure,
+    scheduler_routes, Scheduler, SchedulerEvent,
 };
-use gitforge_storage::FileStorage;
+use gitforge_storage::{FileJobLogStore, FileStorage};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -417,6 +419,7 @@ async fn main() -> anyhow::Result<()> {
         }
 
         let sweep_pool = pool.clone();
+        let sweep_metrics = metrics.clone();
         tokio::spawn(async move {
             let finalized = reconcile_orphaned_runs(&sweep_pool).await;
             if finalized > 0 {
@@ -433,37 +436,11 @@ async fn main() -> anyhow::Result<()> {
             if let Err(e) = cleanup_stale_object_caches(&workspace_root()).await {
                 tracing::warn!(error = %e, "object cache cleanup deferred");
             }
-            // Artifact retention (Phase 5.2): delete artifacts older than
-            // GITFORGE_ARTIFACT_RETENTION_DAYS (default 30). Read at the
-            // edge, once; the core sweep takes the duration as a value.
-            let retention_days: i64 = std::env::var("GITFORGE_ARTIFACT_RETENTION_DAYS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(30);
-            let store = FileStorage::new(artifact_root_for_sweep())
-                .await
-                .map_err(|e| {
-                    tracing::warn!(error = %e, "artifact retention sweep: storage unavailable");
-                    e
-                });
-            if let Ok(store) = store {
-                match gitforge_storage::artifact::sweep_expired_artifacts(
-                    &store,
-                    chrono::Duration::days(retention_days),
-                )
-                .await
-                {
-                    Ok((removed, reclaimed)) if removed > 0 => tracing::info!(
-                        removed,
-                        reclaimed_bytes = reclaimed,
-                        retention_days,
-                        "artifact retention sweep complete"
-                    ),
-                    Ok(_) => {}
-                    Err(error) => tracing::warn!(%error, "artifact retention sweep failed"),
-                }
-            }
-            run_reconciliation_loop(sweep_pool).await;
+            // Storage retention (G3) now runs periodically inside the
+            // reconciliation loop (whose first tick is immediate), so the
+            // startup one-shot artifact sweep is removed in favour of the
+            // periodic sweep that also bounds cache and job logs.
+            run_reconciliation_loop(sweep_pool, sweep_metrics).await;
         });
     }
 
@@ -733,6 +710,7 @@ async fn main() -> anyhow::Result<()> {
     // service — a silent observability defect (2026-11-02).
     let gauge_db = scheduler_db.clone();
     let gauge_metrics = metrics.clone();
+    let gauge_scheduler = scheduler_arc.clone();
     let gauge_shutdown = shutdown.clone();
     let _gauge_handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(GAUGE_REFRESH_SECS));
@@ -760,6 +738,43 @@ async fn main() -> anyhow::Result<()> {
                         Err(error) => {
                             tracing::warn!(%error, "gauge refresh: job count failed");
                         }
+                    }
+                    // Host pressure and runner load come from live process
+                    // state, not the database. An unavailable PSI counter
+                    // leaves the last reading rather than reporting zero.
+                    let pressure = HostIoPressure::read_system();
+                    gauge_metrics.set_host_pressure(
+                        pressure.full_avg10_pct(),
+                        pressure.cpu_some_avg10_pct(),
+                    );
+                    let (active_jobs, capacity, oldest_lease_age_secs) =
+                        gauge_scheduler.runner_load_summary().await;
+                    gauge_metrics.set_runner_load(
+                        active_jobs,
+                        capacity,
+                        oldest_lease_age_secs,
+                    );
+                    // Storage surface bytes (G1): walk the four roots off the
+                    // async runtime. The walk is metadata-only and periodic
+                    // (every GAUGE_REFRESH_SECS), so a large root cannot stall
+                    // a worker thread. Roots are re-derived each tick like the
+                    // retention sweep, since env config is authoritative.
+                    let artifact_root = artifact_root_for_sweep();
+                    let workspace = workspace_root();
+                    let usage = tokio::task::spawn_blocking(move || {
+                        (
+                            gitforge_storage::disk_usage_bytes(&artifact_root.join("artifacts")),
+                            gitforge_storage::disk_usage_bytes(&artifact_root.join("cache")),
+                            gitforge_storage::disk_usage_bytes(&artifact_root.join("job_logs")),
+                            gitforge_storage::disk_usage_bytes(&workspace),
+                        )
+                    })
+                    .await;
+                    if let Ok((artifact_bytes, cache_bytes, log_bytes, workspace_bytes)) = usage {
+                        gauge_metrics.artifact_bytes_total.set(artifact_bytes as i64);
+                        gauge_metrics.cache_bytes_total.set(cache_bytes as i64);
+                        gauge_metrics.job_log_bytes_total.set(log_bytes as i64);
+                        gauge_metrics.workspace_bytes_total.set(workspace_bytes as i64);
                     }
                 }
                 () = tokio::time::sleep(Duration::from_secs(1)) => {
@@ -1855,9 +1870,10 @@ async fn reconcile_orphaned_runs(pool: &gitforge_db::Pool) -> usize {
 /// bypasses the completion consumer, so the workspaces it would have freed
 /// are reclaimed on this loop too — the sweep only touches run-owned
 /// directories of already-terminal runs.
-async fn run_reconciliation_loop(pool: gitforge_db::Pool) {
+async fn run_reconciliation_loop(pool: gitforge_db::Pool, metrics: std::sync::Arc<Metrics>) {
     let mut interval = tokio::time::interval(Duration::from_secs(RECONCILE_INTERVAL_SECS));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut total_reclaimed: u64 = 0;
     loop {
         interval.tick().await;
         let finalized = reconcile_orphaned_runs_filtered(
@@ -1877,7 +1893,99 @@ async fn run_reconciliation_loop(pool: gitforge_db::Pool) {
         // strands a never-dispatched row under a terminal run without
         // passing through a per-run sweep.
         sweep_ghost_jobs(&pool).await;
+        // Storage retention (G3): sweep expired artifacts, evict cache over
+        // the cap, and delete expired job logs. Reclaimed bytes accumulate
+        // into the gauge.
+        let reclaimed = storage_retention_sweep().await;
+        if reclaimed > 0 {
+            total_reclaimed += reclaimed;
+            metrics
+                .storage_reclaimed_bytes_total
+                .set(total_reclaimed as i64);
+        }
     }
+}
+
+/// Periodic storage retention sweep (G3): delete expired artifacts, evict
+/// cache entries over the cap, and delete expired job logs. Returns the
+/// total bytes reclaimed across the three roots.
+///
+/// Config is read at the edge each tick (env is authoritative): artifact
+/// and job-log retention horizons in days, and a cache size cap in bytes.
+/// A missing or unavailable root is skipped rather than stalling the
+/// reconciliation loop. Cache entries are derived data, so eviction is
+/// always safe; artifacts and logs are only removed past their retention
+/// horizon, far beyond any active job's lifetime.
+async fn storage_retention_sweep() -> u64 {
+    let artifact_root = artifact_root_for_sweep();
+    let retention_days: i64 = std::env::var("GITFORGE_ARTIFACT_RETENTION_DAYS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30);
+    let log_retention_days: i64 = std::env::var("GITFORGE_JOB_LOG_RETENTION_DAYS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30);
+    let cache_max_bytes: u64 = std::env::var("GITFORGE_CACHE_MAX_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10 * 1024 * 1024 * 1024);
+
+    let mut reclaimed = 0u64;
+
+    // Artifacts and cache both live under FileStorage.
+    match FileStorage::new(&artifact_root).await {
+        Ok(store) => {
+            match gitforge_storage::artifact::sweep_expired_artifacts(
+                &store,
+                chrono::Duration::days(retention_days),
+            )
+            .await
+            {
+                Ok((removed, bytes)) => {
+                    reclaimed += bytes;
+                    if removed > 0 {
+                        tracing::info!(
+                            removed,
+                            reclaimed_bytes = bytes,
+                            retention_days,
+                            "artifact retention sweep"
+                        );
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "artifact retention sweep failed"),
+            }
+            match store.evict_cache_over(cache_max_bytes).await {
+                Ok(bytes) if bytes > 0 => {
+                    reclaimed += bytes;
+                    tracing::info!(reclaimed_bytes = bytes, "cache eviction");
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "cache eviction failed"),
+            }
+        }
+        Err(error) => tracing::warn!(%error, "storage retention: storage unavailable"),
+    }
+
+    // Job logs live under FileJobLogStore.
+    match FileJobLogStore::new(&artifact_root).await {
+        Ok(log_store) => {
+            match log_store
+                .sweep_expired_logs(chrono::Duration::days(log_retention_days))
+                .await
+            {
+                Ok(bytes) if bytes > 0 => {
+                    reclaimed += bytes;
+                    tracing::info!(reclaimed_bytes = bytes, "job log retention sweep");
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "job log retention sweep failed"),
+            }
+        }
+        Err(error) => tracing::warn!(%error, "storage retention: job log store unavailable"),
+    }
+
+    reclaimed
 }
 
 /// Cancel every never-dispatched job row sitting under an already-terminal
