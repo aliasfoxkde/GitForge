@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RefVersion {
     /// Unique identifier for this ref version entry
-    pub id: Uuid,
+    pub id: uuid::Uuid,
     /// Repository this ref belongs to
     pub repo_id: RepoId,
     /// Git ref name (e.g. "refs/heads/main", "refs/tags/v1.0")
@@ -22,7 +22,7 @@ pub struct RefVersion {
     /// CAS pack ID containing the objects for this ref version
     pub pack_id: String,
     /// Parent ref version ID (allows chain traversal)
-    pub parent_ref_version_id: Option<Uuid>,
+    pub parent_ref_version_id: Option<uuid::Uuid>,
     /// When this ref version was created
     pub created_at: DateTime<Utc>,
 }
@@ -34,10 +34,10 @@ impl RefVersion {
         ref_name: String,
         tip_commit: String,
         pack_id: String,
-        parent_ref_version_id: Option<Uuid>,
+        parent_ref_version_id: Option<uuid::Uuid>,
     ) -> Self {
         Self {
-            id: Uuid::new(),
+            id: uuid::Uuid::new_v4(),
             repo_id,
             ref_name,
             tip_commit,
@@ -53,7 +53,7 @@ impl RefVersion {
     }
 }
 
-use uuid::Uuid as Uuid;
+
 
 #[cfg(test)]
 mod tests {
@@ -77,7 +77,7 @@ mod tests {
 
     #[test]
     fn test_ref_version_with_parent() {
-        let parent_id = Uuid::new();
+        let parent_id = uuid::Uuid::new_v4();
         let rv = RefVersion::new(
             RepoId::new(),
             "refs/heads/feature".to_string(),

@@ -101,6 +101,7 @@ git2 = "0.21"
 # Utils
 lazy_static = "1.4"
 tempfile = "3"
+socket2 = { version = "0.5", features = ["all"] }
 
 # CLI
 clap = { version = "4.6", features = ["derive"] }

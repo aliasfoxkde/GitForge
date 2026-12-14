@@ -37,25 +37,25 @@ impl RefVersionQueries {
         tip_commit: String,
         pack_id: String,
     ) -> Result<RefVersionRecord> {
-        let mut cx = begin_immediate(pool).await?;
+        let mut cx = begin_immediate(pool.pool(), "ref_version upsert").await?;
 
         // 1. Find the current latest version for this ref
-        let current = sqlx::query_as::<_, Option<RefVersionRecord>>(
+        let current = sqlx::query_as::<_, RefVersionRecord>(
             r#"SELECT id, repo_id, ref_name, tip_commit, pack_id, parent_ref_version_id
                FROM ref_versions
                WHERE repo_id = ? AND ref_name = ?
                ORDER BY created_at DESC
                LIMIT 1"#,
         )
-        .bind(repo_id.0)
+        .bind(repo_id.0.to_string())
         .bind(&ref_name)
         .fetch_optional(&mut *cx)
-        .await?;
+        .await.map_err(|e| Error::database(format!("ref_version query failed: {e}")))?;
 
         let parent_id = current.as_ref().map(|r| r.id);
 
         // 2. Insert the new version
-        let new_id = Uuid::new();
+        let new_id = Uuid::new_v4();
         let new_id_hex = new_id.to_string();
         let repo_id_hex = repo_id.0.to_string();
 
@@ -70,25 +70,16 @@ impl RefVersionQueries {
         .bind(&pack_id)
         .bind(parent_id.as_ref().map(|id| id.to_string()))
         .execute(&mut *cx)
-        .await?;
+        .await.map_err(|e| Error::database(format!("ref_version insert failed: {e}")))?;
 
-        // 3. Update the current latest version's unique constraint won't matter
-        //    since the new row already satisfies it (it replaces the old one)
-        //    In practice the UNIQUE (repo_id, ref_name) constraint on the table
-        //    would need a partial index or trigger to allow multiple versions.
-        //    The migration handles this with the UNIQUE constraint — only one
-        //    latest version per ref is enforced at the schema level.
-
-        // 4. Return the new record
+        // 3. Return the new record
         Ok(RefVersionRecord {
             id: new_id,
-            repo_id: Uuid::parse_str(&repo_id_hex).map_err(|_| {
-                Error::database(format!("invalid repo_id in ref version: {}", repo_id.0))
-            })?,
+            repo_id: repo_id.0,
             ref_name,
             tip_commit,
             pack_id,
-            parent_ref_version_id,
+            parent_ref_version_id: parent_id,
         })
     }
 
@@ -109,8 +100,8 @@ impl RefVersionQueries {
         )
         .bind(&repo_id_hex)
         .bind(ref_name)
-        .fetch_optional(&mut *acquire_timed(pool).await?)
-        .await?;
+        .fetch_optional(&mut *acquire_timed(pool.pool()).await?)
+        .await.map_err(|e| Error::database(format!("ref_version latest query failed: {e}")))?;
 
         Ok(record)
     }
@@ -135,8 +126,8 @@ impl RefVersionQueries {
         .bind(&repo_id_hex)
         .bind(ref_name)
         .bind(limit)
-        .fetch_all(&mut *acquire_timed(pool).await?)
-        .await?;
+        .fetch_all(&mut *acquire_timed(pool.pool()).await?)
+        .await.map_err(|e| Error::database(format!("ref_version chain query failed: {e}")))?;
 
         Ok(records)
     }
@@ -150,8 +141,8 @@ impl RefVersionQueries {
                ORDER BY created_at DESC"#,
         )
         .bind(pack_id)
-        .fetch_all(&mut *acquire_timed(pool).await?)
-        .await?;
+        .fetch_all(&mut *acquire_timed(pool.pool()).await?)
+        .await.map_err(|e| Error::database(format!("ref_version by_pack_id query failed: {e}")))?;
 
         Ok(records)
     }

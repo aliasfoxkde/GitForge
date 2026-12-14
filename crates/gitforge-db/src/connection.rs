@@ -230,7 +230,8 @@ pub(crate) fn heal_poisoned_connection<'c>(
 /// SQLite connection pool wrapper
 #[derive(Clone)]
 pub struct Pool {
-    pool: SqlitePool,
+    read_pool: SqlitePool,
+    write_pool: SqlitePool,
 }
 
 /// Execute a migration statement, tolerating a concurrent process that
@@ -347,27 +348,29 @@ impl Pool {
             .busy_timeout(Duration::from_secs(30))
             .foreign_keys(true);
 
-        let pool = connect_with_retry(|| {
+        // Create write pool (smaller, for writes)
+        let write_pool = connect_with_retry(|| {
             SqlitePoolOptions::new()
-                .max_connections(5)
-                // A starved waiter must fail fast, not hang its caller: with
-                // no acquire timeout, a scheduler refresh that cannot get a
-                // connection blocks its whole loop, jobs sit `queued` with no
-                // executor, and the wedge is silent until an operator restarts
-                // the unit (measured 2026-10-25: ~1 h of `pool timed out`
-                // warnings with zero job containers). The default 10 s bounds
-                // one wait to well under the callers' own retry periods, so a
-                // starved cycle degrades to visible errors that the retry paths
-                // absorb instead of a dead scheduler; a caller that needs a
-                // different bound passes it to `new_with_acquire_timeout`.
+                .max_connections(3)
                 .acquire_timeout(acquire_timeout)
                 .before_acquire(|conn, _meta| heal_poisoned_connection(conn))
                 .connect_with(options.clone())
         })
         .await
-        .map_err(|e| Error::database(format!("failed to connect to database: {e}")))?;
+        .map_err(|e| Error::database(format!("failed to connect write pool: {e}")))?;
 
-        Ok(Self { pool })
+        // Create read pool (larger, for reads)
+        let read_pool = connect_with_retry(|| {
+            SqlitePoolOptions::new()
+                .max_connections(10)
+                .acquire_timeout(acquire_timeout)
+                .before_acquire(|conn, _meta| heal_poisoned_connection(conn))
+                .connect_with(options.clone())
+        })
+        .await
+        .map_err(|e| Error::database(format!("failed to connect read pool: {e}")))?;
+
+        Ok(Self { read_pool, write_pool })
     }
 
     /// Create an in-memory pool for testing
@@ -377,7 +380,12 @@ impl Pool {
 
     /// Get the underlying pool
     pub fn pool(&self) -> &SqlitePool {
-        &self.pool
+        &self.write_pool
+    }
+
+    /// Get the read pool for read-only operations
+    pub fn read_pool(&self) -> &SqlitePool {
+        &self.read_pool
     }
 
     /// Run migrations to create tables
@@ -395,7 +403,7 @@ impl Pool {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| Error::database(format!("failed to create users table: {e}")))?;
 
@@ -403,7 +411,7 @@ impl Pool {
         // existed. Existing accounts receive the least-privileged developer
         // role and can be promoted explicitly by an administrative workflow.
         execute_tolerating_duplicate(
-            &self.pool,
+            &self.write_pool,
             "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'developer'",
         )
         .await?;
@@ -423,7 +431,7 @@ impl Pool {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| Error::database(format!("failed to create repositories table: {e}")))?;
 
@@ -434,7 +442,7 @@ impl Pool {
             "ALTER TABLE repositories ADD COLUMN required_checks TEXT NOT NULL DEFAULT '[]'",
             "ALTER TABLE repositories ADD COLUMN deny_non_fast_forward INTEGER NOT NULL DEFAULT 0",
         ] {
-            execute_tolerating_duplicate(&self.pool, statement).await?;
+            execute_tolerating_duplicate(&self.write_pool, statement).await?;
         }
 
         // Create ssh_keys table. A key's fingerprint is globally unique:
@@ -453,7 +461,7 @@ impl Pool {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| Error::database(format!("failed to create ssh_keys table: {e}")))?;
 
@@ -472,7 +480,7 @@ impl Pool {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| Error::database(format!("failed to create pipelines table: {e}")))?;
 
@@ -484,7 +492,7 @@ impl Pool {
             ON pipelines(repo_id, name) WHERE active = 1
             "#,
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| Error::database(format!("failed to create pipelines active index: {e}")))?;
 
@@ -509,7 +517,7 @@ impl Pool {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| Error::database(format!("failed to create pipeline_runs table: {e}")))?;
 
@@ -524,7 +532,7 @@ impl Pool {
             "ALTER TABLE pipeline_runs ADD COLUMN ref_name TEXT",
             "ALTER TABLE pipeline_runs ADD COLUMN push_base_sha TEXT",
         ] {
-            execute_tolerating_duplicate(&self.pool, statement).await?;
+            execute_tolerating_duplicate(&self.write_pool, statement).await?;
         }
 
         // Create pipeline_trigger_requests table: the durable hand-off
@@ -550,7 +558,7 @@ impl Pool {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| {
             Error::database(format!(
@@ -567,7 +575,7 @@ impl Pool {
             "SELECT name FROM pragma_table_info('pipeline_trigger_requests') \
              WHERE name = 'pipeline_id'",
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.write_pool)
         .await
         .map_err(|e| {
             Error::database(format!(
@@ -581,7 +589,7 @@ impl Pool {
             // duplicate is tolerated the way every other ADD COLUMN
             // migration here is.
             execute_tolerating_duplicate(
-                &self.pool,
+                &self.write_pool,
                 "ALTER TABLE pipeline_trigger_requests ADD COLUMN pipeline_id TEXT",
             )
             .await?;
@@ -591,7 +599,7 @@ impl Pool {
             // the drop is idempotent: whichever process creates the
             // widened index last leaves it in place.
             sqlx::query("DROP INDEX IF EXISTS idx_trigger_requests_active")
-                .execute(&self.pool)
+                .execute(&self.write_pool)
                 .await
                 .map_err(|e| {
                     Error::database(format!(
@@ -623,7 +631,7 @@ impl Pool {
             WHERE status IN ('pending', 'processing')
             "#,
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| Error::database(format!("failed to create trigger request index: {e}")))?;
 
@@ -634,7 +642,7 @@ impl Pool {
             ON pipeline_trigger_requests(status, updated_at)
             "#,
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| {
             Error::database(format!(
@@ -662,7 +670,7 @@ impl Pool {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| Error::database(format!("failed to create refresh_tokens table: {e}")))?;
 
@@ -673,7 +681,7 @@ impl Pool {
             ON refresh_tokens(token_hash)
             "#,
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| Error::database(format!("failed to create refresh token index: {e}")))?;
 
@@ -696,34 +704,34 @@ impl Pool {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| Error::database(format!("failed to create runners table: {e}")))?;
 
         execute_tolerating_duplicate(
-            &self.pool,
+            &self.write_pool,
             "ALTER TABLE runners ADD COLUMN paused INTEGER NOT NULL DEFAULT 0",
         )
         .await?;
         execute_tolerating_duplicate(
-            &self.pool,
+            &self.write_pool,
             "ALTER TABLE runners ADD COLUMN storage_domain TEXT NOT NULL DEFAULT 'default'",
         )
         .await?;
         execute_tolerating_duplicate(
-            &self.pool,
+            &self.write_pool,
             "ALTER TABLE runners ADD COLUMN pause_generation INTEGER NOT NULL DEFAULT 0",
         )
         .await?;
         execute_tolerating_duplicate(
-            &self.pool,
+            &self.write_pool,
             "ALTER TABLE runners ADD COLUMN labels TEXT NOT NULL DEFAULT '[]'",
         )
         .await?;
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS runner_drain_receipts (runner_id TEXT PRIMARY KEY REFERENCES runners(id) ON DELETE CASCADE, generation INTEGER NOT NULL, active_job_ids TEXT NOT NULL, owned_container_ids TEXT NOT NULL, acknowledged_at TEXT NOT NULL)",
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|error| Error::database(format!("failed to create runner drain receipts: {error}")))?;
 
@@ -747,11 +755,11 @@ impl Pool {
         let duplicate_names = sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM (SELECT name FROM runners GROUP BY name HAVING COUNT(*) > 1)",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&self.write_pool)
         .await
         .map_err(|e| Error::database(format!("failed to check duplicate runner names: {e}")))?;
         if duplicate_names > 0 {
-            let mut tx = begin_immediate(&self.pool, "runner rename").await?;
+            let mut tx = begin_immediate(&self.write_pool, "runner rename").await?;
             sqlx::query(
                 r#"
                 UPDATE runners SET name = name || '-legacy-' || id
@@ -770,7 +778,7 @@ impl Pool {
                 .map_err(|e| Error::database(format!("failed to commit runner rename: {e}")))?;
         }
         sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_runners_name ON runners(name)")
-            .execute(&self.pool)
+            .execute(&self.write_pool)
             .await
             .map_err(|e| Error::database(format!("failed to create runners name index: {e}")))?;
 
@@ -778,7 +786,7 @@ impl Pool {
         // Old `working_dir` values were host workspace paths. Keep them in
         // that legacy column and backfill the explicit workspace path.
         let prior_job_columns = sqlx::query("PRAGMA table_info(jobs)")
-            .fetch_all(&self.pool)
+            .fetch_all(&self.write_pool)
             .await
             .map_err(|e| Error::database(format!("failed to inspect jobs schema: {e}")))?;
         let had_jobs_table = !prior_job_columns.is_empty();
@@ -814,7 +822,7 @@ impl Pool {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| Error::database(format!("failed to create jobs table: {e}")))?;
 
@@ -851,13 +859,13 @@ impl Pool {
             // rows dispatchable unchanged.
             "ALTER TABLE jobs ADD COLUMN runs_on TEXT NOT NULL DEFAULT '[]'",
         ] {
-            execute_tolerating_duplicate(&self.pool, statement).await?;
+            execute_tolerating_duplicate(&self.write_pool, statement).await?;
         }
         if had_jobs_table && !had_workspace_path {
             sqlx::query(
                 "UPDATE jobs SET workspace_path = working_dir WHERE working_dir IS NOT NULL",
             )
-            .execute(&self.pool)
+            .execute(&self.write_pool)
             .await
             .map_err(|e| {
                 Error::database(format!("failed to migrate legacy job workspace paths: {e}"))
@@ -879,7 +887,7 @@ impl Pool {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| Error::database(format!("failed to create artifacts table: {e}")))?;
 
@@ -899,7 +907,7 @@ impl Pool {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| Error::database(format!("failed to create job log chunks table: {e}")))?;
 
@@ -917,7 +925,7 @@ impl Pool {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| Error::database(format!("failed to create events table: {e}")))?;
 
@@ -928,7 +936,7 @@ impl Pool {
             "ALTER TABLE events ADD COLUMN delivery_until TEXT",
             "ALTER TABLE events ADD COLUMN delivery_attempts INTEGER NOT NULL DEFAULT 0",
         ] {
-            execute_tolerating_duplicate(&self.pool, statement).await?;
+            execute_tolerating_duplicate(&self.write_pool, statement).await?;
         }
 
         // Operator submissions use a durable idempotency record so retries
@@ -945,7 +953,7 @@ impl Pool {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| Error::database(format!("failed to create job idempotency table: {e}")))?;
 
@@ -970,7 +978,7 @@ impl Pool {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| Error::database(format!("failed to create publication outbox: {e}")))?;
 
@@ -998,7 +1006,7 @@ impl Pool {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| Error::database(format!("failed to create review_runs table: {e}")))?;
 
@@ -1035,17 +1043,17 @@ impl Pool {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| Error::database(format!("failed to create review_findings table: {e}")))?;
 
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_review_runs_repo ON review_runs(repo_id)")
-            .execute(&self.pool)
+            .execute(&self.write_pool)
             .await
             .map_err(|e| Error::database(format!("failed to create idx_review_runs_repo: {e}")))?;
 
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_review_runs_status ON review_runs(status)")
-            .execute(&self.pool)
+            .execute(&self.write_pool)
             .await
             .map_err(|e| {
                 Error::database(format!("failed to create idx_review_runs_status: {e}"))
@@ -1054,13 +1062,13 @@ impl Pool {
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_review_findings_run ON review_findings(run_id)",
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| Error::database(format!("failed to create idx_review_findings_run: {e}")))?;
 
         // Create indexes for performance
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status)")
-            .execute(&self.pool)
+            .execute(&self.write_pool)
             .await
             .map_err(|e| Error::database(format!("failed to create idx_jobs_status: {e}")))?;
 
@@ -1072,7 +1080,7 @@ impl Pool {
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_jobs_running_started ON jobs(started_at) WHERE status = 'running'",
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| {
             Error::database(format!("failed to create idx_jobs_running_started: {e}"))
@@ -1088,28 +1096,28 @@ impl Pool {
               AND status IN ('pending', 'queued', 'assigned', 'running')
             "#,
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| {
             Error::database(format!("failed to create idx_jobs_stranded_evidence: {e}"))
         })?;
 
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_jobs_pipeline_run_id ON jobs(pipeline_run_id)")
-            .execute(&self.pool)
+            .execute(&self.write_pool)
             .await
             .map_err(|e| {
                 Error::database(format!("failed to create idx_jobs_pipeline_run_id: {e}"))
             })?;
 
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_pipeline_runs_pipeline_id ON pipeline_runs(pipeline_id)")
-            .execute(&self.pool)
+            .execute(&self.write_pool)
             .await
             .map_err(|e| Error::database(format!("failed to create idx_pipeline_runs_pipeline_id: {e}")))?;
 
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_repositories_owner_id ON repositories(owner_id)",
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| Error::database(format!("failed to create idx_repositories_owner_id: {e}")))?;
 
@@ -1123,7 +1131,7 @@ impl Pool {
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs(status, created_at)",
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| Error::database(format!("failed to create idx_jobs_status_created: {e}")))?;
 
@@ -1138,7 +1146,7 @@ impl Pool {
              ON pipeline_runs(created_at ASC) \
              WHERE status NOT IN ('succeeded', 'failed', 'cancelled', 'timed_out', 'timeout', 'timed-out')",
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| Error::database(format!("failed to create idx_pipeline_runs_nonterminal: {e}")))?;
 
@@ -1148,7 +1156,7 @@ impl Pool {
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_events_type_created ON events(event_type, created_at)",
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| Error::database(format!("failed to create idx_events_type_created: {e}")))?;
 
@@ -1162,7 +1170,7 @@ impl Pool {
             WHERE event_type IN ('ci.trigger.pending', 'ci.trigger.delivering')
             "#,
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| Error::database(format!("failed to create idx_events_delivery: {e}")))?;
 
@@ -1171,7 +1179,7 @@ impl Pool {
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_pipeline_runs_created ON pipeline_runs(created_at DESC)",
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| Error::database(format!("failed to create idx_pipeline_runs_created: {e}")))?;
 
@@ -1181,7 +1189,7 @@ impl Pool {
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_pipeline_runs_repo_created ON pipeline_runs(repo_id, created_at DESC)",
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| {
             Error::database(format!("failed to create idx_pipeline_runs_repo_created: {e}"))
@@ -1204,7 +1212,7 @@ impl Pool {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| {
             Error::database(format!(
@@ -1215,9 +1223,45 @@ impl Pool {
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_dead_letter_created ON ci_trigger_dead_letter(created_at DESC)",
         )
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(|e| Error::database(format!("failed to create idx_dead_letter_created: {e}")))?;
+
+        // Create ref_versions table for pack reuse across branches
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS ref_versions (
+                id TEXT PRIMARY KEY,
+                repo_id TEXT NOT NULL,
+                ref_name TEXT NOT NULL,
+                tip_commit TEXT NOT NULL,
+                pack_id TEXT NOT NULL,
+                parent_ref_version_id TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (repo_id) REFERENCES repositories(id),
+                FOREIGN KEY (parent_ref_version_id) REFERENCES ref_versions(id)
+            )
+            "#,
+        )
+        .execute(&self.write_pool)
+        .await
+        .map_err(|e| Error::database(format!("failed to create ref_versions table: {e}")))?;
+
+        // Index for efficient ref version lookups
+        sqlx::query(
+            r#"CREATE INDEX IF NOT EXISTS idx_ref_versions_repo_ref ON ref_versions(repo_id, ref_name, created_at DESC)"#,
+        )
+        .execute(&self.write_pool)
+        .await
+        .map_err(|e| Error::database(format!("failed to create idx_ref_versions_repo_ref: {e}")))?;
+
+        // Index for pack ID lookups
+        sqlx::query(
+            r#"CREATE INDEX IF NOT EXISTS idx_ref_versions_pack_id ON ref_versions(pack_id)"#,
+        )
+        .execute(&self.write_pool)
+        .await
+        .map_err(|e| Error::database(format!("failed to create idx_ref_versions_pack_id: {e}")))?;
 
         tracing::info!("database migrations completed successfully");
         Ok(())
@@ -1226,7 +1270,7 @@ impl Pool {
     /// Check database health
     pub async fn health_check(&self) -> Result<()> {
         sqlx::query("SELECT 1")
-            .execute(&self.pool)
+            .execute(&self.write_pool)
             .await
             .map_err(|e| Error::database(format!("health check failed: {e}")))?;
         Ok(())
