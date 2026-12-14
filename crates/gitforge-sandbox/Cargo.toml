@@ -17,7 +17,7 @@ tracing = { workspace = true }
 tokio = { workspace = true }
 futures = { workspace = true }
 async-trait = { workspace = true }
-bollard = "0.21"
+bollard = "0.22"
 futures-util = "0.3"
 # Scratch-space probing for the backend health report (R6.3).
 rustix = { version = "1", features = ["fs"] }
