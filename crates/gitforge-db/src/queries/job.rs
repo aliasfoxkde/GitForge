@@ -1395,7 +1395,9 @@ impl JobQueries {
         .execute(&mut *tx)
         .await
         .map_err(|e| Error::database(format!("prune jobs: {e}")))?;
-        tx.commit().await.map_err(|e| Error::database(format!("prune commit: {e}")))?;
+        tx.commit()
+            .await
+            .map_err(|e| Error::database(format!("prune commit: {e}")))?;
         Ok(result.rows_affected())
     }
 }
