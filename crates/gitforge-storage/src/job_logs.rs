@@ -224,6 +224,62 @@ impl FileJobLogStore {
             bytes: size_bytes,
         })
     }
+
+    /// Delete job logs whose metadata is older than `max_age`, returning
+    /// the bytes reclaimed.
+    ///
+    /// Each log is a `.log` plus a `.meta.json` carrying `created_at`. A
+    /// log whose meta predates the cutoff is removed together with its
+    /// metadata; the `.log` size counts toward the reclaimed total. Logs
+    /// for still-active jobs are never touched because callers pass a
+    /// retention horizon far beyond any job's lifetime. A missing or
+    /// unparseable meta is skipped rather than guessed at.
+    pub async fn sweep_expired_logs(&self, max_age: chrono::Duration) -> Result<u64> {
+        let logs_dir = self.root.join("job_logs");
+        let cutoff = chrono::Utc::now() - max_age;
+        let mut entries = match fs::read_dir(&logs_dir).await {
+            Ok(entries) => entries,
+            Err(_) => return Ok(0),
+        };
+        let mut reclaimed = 0u64;
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|e| Error::storage(format!("failed to read job_logs dir: {e}")))?
+        {
+            let path = entry.path();
+            let is_meta = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.ends_with(".meta.json"));
+            if !is_meta {
+                continue;
+            }
+            let meta_bytes = match fs::read(&path).await {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            let meta: JobLogMeta = match serde_json::from_slice(&meta_bytes) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.created_at >= cutoff {
+                continue;
+            }
+            let log_path = self.log_path(&meta.job_id);
+            let log_size = match fs::metadata(&log_path).await {
+                Ok(m) => m.len(),
+                Err(_) => 0,
+            };
+            let _ = fs::remove_file(&log_path).await;
+            let _ = fs::remove_file(&path).await;
+            reclaimed += log_size;
+        }
+        if reclaimed > 0 {
+            tracing::info!("swept expired job logs, reclaimed {reclaimed} bytes");
+        }
+        Ok(reclaimed)
+    }
 }
 
 #[async_trait]
@@ -643,5 +699,57 @@ mod tests {
         assert_eq!(store.list().await.unwrap().len(), 1);
         store.delete(&job_id).await.unwrap();
         assert!(store.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_sweep_expired_logs_removes_only_old() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let store = FileJobLogStore::new(temp_dir.path()).await.unwrap();
+
+        // A recent log must survive the sweep.
+        let job_recent = JobId::new();
+        let recent_data = b"recent log output\n".to_vec();
+        store
+            .bounded_put(job_recent, recent_data.clone(), 1024)
+            .await
+            .unwrap();
+
+        // An old log: its metadata predates the retention cutoff.
+        let job_old = JobId::new();
+        let old_data = vec![b'x'; 512];
+        store
+            .bounded_put(job_old, old_data.clone(), 1024)
+            .await
+            .unwrap();
+        let old_meta = JobLogMeta {
+            job_id: job_old,
+            size_bytes: old_data.len() as u64,
+            created_at: chrono::Utc::now() - chrono::Duration::days(60),
+        };
+        std::fs::write(
+            temp_dir
+                .path()
+                .join("job_logs")
+                .join(format!("{job_old}.meta.json")),
+            serde_json::to_string(&old_meta).unwrap(),
+        )
+        .unwrap();
+
+        let reclaimed = store
+            .sweep_expired_logs(chrono::Duration::days(30))
+            .await
+            .unwrap();
+
+        // Only the old log's bytes are reclaimed.
+        assert_eq!(reclaimed, old_data.len() as u64);
+        // The old log and its metadata are gone.
+        assert!(store.get(&job_old).await.unwrap().is_none());
+        assert!(!temp_dir
+            .path()
+            .join("job_logs")
+            .join(format!("{job_old}.meta.json"))
+            .exists());
+        // The recent log survives intact.
+        assert_eq!(store.get(&job_recent).await.unwrap().unwrap(), recent_data);
     }
 }

@@ -1,10 +1,10 @@
 //! Integration test helpers shared across all integration tests
 
-use gitforge_common::{JobId, PipelineId, PipelineRunId, RepoId, RunnerId, UserId};
+use gitforge_common::{PipelineId, RepoId, UserId};
 use gitforge_db::models::{Pipeline, PipelineRun, Repository, Runner, RunnerType, User};
 use gitforge_db::Pool;
 use gitforge_scheduler::{Scheduler, scheduler_routes, create_state};
-use gitforge_ci::{PipelineDefinition, PipelineTriggerEvent, TriggerType, JobDefinition, StepDefinition};
+use gitforge_ci::{JobDefinition, PipelineDefinition, StepDefinition, TriggerType};
 use std::collections::HashMap;
 
 /// Create a test user
@@ -34,6 +34,7 @@ pub fn create_test_pipeline(repo_id: RepoId) -> Pipeline {
         trigger_type: "push".to_string(),
         config: serde_json::json!({}),
         created_at: chrono::Utc::now(),
+        active: true,
     }
 }
 
@@ -55,6 +56,7 @@ pub fn create_test_runner(name: &str, runner_type: RunnerType) -> Runner {
 /// Create a simple pipeline definition for testing
 pub fn create_simple_pipeline_definition() -> PipelineDefinition {
     PipelineDefinition {
+        trigger_refs: None,
         name: "test-pipeline".to_string(),
         version: "1.0".to_string(),
         trigger_on: vec![TriggerType::Push],
@@ -75,6 +77,11 @@ pub fn create_simple_pipeline_definition() -> PipelineDefinition {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
             JobDefinition {
                 name: "test".to_string(),
@@ -91,6 +98,11 @@ pub fn create_simple_pipeline_definition() -> PipelineDefinition {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
         ],
     }

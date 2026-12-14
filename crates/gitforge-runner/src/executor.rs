@@ -1398,18 +1398,31 @@ mod tests {
             .await
             .expect("Docker must be available");
         let job_id = JobId::new();
+        // The job deadline covers sandbox acquisition as well as the step,
+        // so a deadline that is also the acquisition budget turns this test
+        // into a race: on a slow host the acquisition consumes the whole
+        // budget and the job fails in acquisition ("failed to create
+        // sandbox: acquisition timed out"), never in the step this test is
+        // about (observed 2026-12-10 in the coverage lane, which runs the
+        // ignored tests). The deadline is therefore comfortably longer than
+        // any acquisition, and the step sleeps past it.
         let job = ExecutableJob::new(job_id, PipelineRunId::new(), "alpine:latest".to_string())
-            .with_steps(vec![JobStep::new("hang", "sleep 30")])
-            .with_timeout(5);
+            .with_steps(vec![JobStep::new("hang", "sleep 120")])
+            .with_timeout(30);
 
         let result = executor.execute(job).await;
 
         assert!(!result.success);
         assert_eq!(result.exit_code, -1);
+        assert!(
+            result.timed_out,
+            "the step must be killed by the job deadline, not fail in acquisition: {:?}",
+            result.error
+        );
         assert!(result
             .error
             .as_deref()
-            .is_some_and(|error| error.contains("timeout")));
+            .is_some_and(|error| error.contains("timed out")));
         assert_eq!(executor.active_job_count().await, 0);
         assert!(executor
             .pool

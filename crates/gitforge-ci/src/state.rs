@@ -87,12 +87,21 @@ impl JobStateMachine {
         // `JobAssigned` when it dispatches a job, and the completion
         // consumer replays the same transition when the runner reports
         // back. The replay must not read as an invalid transition.
-        if self.status == JobStatus::Assigned {
+        //
+        // The same holds for a mirror already at `Running`. An engine
+        // rebuilt after a control-plane restart is adopted at the durable
+        // status, so a job that was running when the process died comes
+        // back at `Running`; the completion consumer then replays this
+        // transition on its way to applying the runner's outcome. Walking
+        // the job backwards to `Assigned` would discard the fact that it
+        // was running, so only the runner binding is refreshed.
+        if self.status == JobStatus::Assigned || self.status == JobStatus::Running {
             if self.runner_id.is_some_and(|current| current != runner_id) {
                 return Err(gitforge_common::Error::invalid_input(
                     "job is already assigned to another runner",
                 ));
             }
+            self.runner_id = Some(runner_id);
             return Ok(());
         }
         self.ensure_valid_transition(JobStatus::Assigned)?;
@@ -104,6 +113,16 @@ impl JobStateMachine {
 
     /// Transition to running state
     pub fn start(&mut self) -> Result<()> {
+        // Starting a job that is already running is idempotent, and the
+        // original start time is kept. An engine rebuilt after a
+        // control-plane restart is adopted at the durable status, so a job
+        // that was running when the process died comes back at `Running`
+        // with the durable start time already attached. Re-stamping it with
+        // the current time would move the job's deadline and misreport how
+        // long it has been running.
+        if self.status == JobStatus::Running {
+            return Ok(());
+        }
         self.ensure_valid_transition(JobStatus::Running)?;
         self.status = JobStatus::Running;
         self.started_at = Some(chrono::Utc::now());
@@ -589,5 +608,57 @@ mod tests {
         // Terminal states cannot transition further
         assert!(state.fail(1, "nope".to_string()).is_err());
         assert!(state.succeed(0).is_err());
+    }
+
+    // A mirror restored at `Running` is the shape a control-plane restart
+    // leaves behind: the durable row says the job was running when the
+    // process died. The completion consumer replays the dispatch
+    // transitions on its way to applying the runner's outcome, so the
+    // replay has to be legal from `Running` and the outcome has to land.
+    // Before the fix the replay failed the `Running -> Assigned`
+    // transition and the runner's completion report was dropped from the
+    // mirror entirely.
+    #[test]
+    fn test_assign_is_idempotent_on_a_restored_running_job() {
+        let mut state = JobStateMachine::new(JobId::new());
+        let runner_id = RunnerId::new();
+        state.restore(JobStatus::Running, None);
+
+        state.assign(runner_id).unwrap();
+        assert_eq!(state.status(), JobStatus::Running);
+        assert_eq!(state.runner_id(), Some(runner_id));
+
+        // The replay happens twice: the dispatch event and the completion
+        // report.
+        state.assign(runner_id).unwrap();
+        assert_eq!(state.status(), JobStatus::Running);
+    }
+
+    #[test]
+    fn test_start_keeps_the_durable_start_of_a_restored_running_job() {
+        let started = chrono::Utc::now() - chrono::Duration::seconds(45);
+        let mut state = JobStateMachine::new(JobId::new());
+        state.restore(JobStatus::Running, Some(started));
+
+        state.start().unwrap();
+        assert_eq!(state.status(), JobStatus::Running);
+        assert_eq!(
+            state.started_at(),
+            Some(started),
+            "the durable start time survives the replay"
+        );
+    }
+
+    #[test]
+    fn test_a_restored_running_job_still_reaches_its_outcome() {
+        let mut state = JobStateMachine::new(JobId::new());
+        state.restore(JobStatus::Running, None);
+
+        state.assign(RunnerId::new()).unwrap();
+        state.start().unwrap();
+        state.succeed(0).unwrap();
+
+        assert_eq!(state.status(), JobStatus::Succeeded);
+        assert!(state.is_terminal());
     }
 }

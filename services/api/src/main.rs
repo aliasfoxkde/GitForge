@@ -49,6 +49,8 @@ async fn main() -> anyhow::Result<()> {
 
     // Load configuration
     let config = load_config();
+
+    require_strong_jwt_secret(&config);
     tracing::info!("connecting to database: {}", config.database_url);
 
     // Create database pool
@@ -199,6 +201,47 @@ pub fn load_config() -> ServerConfig {
     }
 }
 
+/// Fail fast at startup when the JWT signing secret is too weak to
+/// authenticate with — the service must not come up with forgeable tokens.
+#[allow(clippy::panic)] // deliberate fail-fast startup abort — see doc comment
+fn require_strong_jwt_secret(config: &ServerConfig) {
+    if let Err(reason) = validate_jwt_secret_strength(&config.jwt_secret) {
+        panic!("JWT_SECRET rejected at startup: {reason}");
+    }
+}
+
+/// Reject secrets too short or too low-entropy to sign tokens with.
+/// 32 bytes is the floor: below that, brute-force resistance is not
+/// meaningful for a service whose tokens authorize repo push/pull.
+fn validate_jwt_secret_strength(secret: &str) -> Result<(), String> {
+    if secret.len() < 32 {
+        return Err(format!(
+            "too short ({} bytes); at least 32 bytes required",
+            secret.len()
+        ));
+    }
+    let mut counts = [0usize; 256];
+    for &b in secret.as_bytes() {
+        counts[b as usize] += 1;
+    }
+    let n = secret.len() as f64;
+    let entropy: f64 = counts
+        .iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| {
+            let p = c as f64 / n;
+            p * p.log2()
+        })
+        .sum();
+    let entropy = -entropy;
+    if entropy < 4.0 {
+        return Err(format!(
+            "insufficient entropy ({entropy:.2} bits/byte); a low-entropy secret is brute-forceable"
+        ));
+    }
+    Ok(())
+}
+
 /// Load configuration for testing (allows env var defaults)
 #[cfg(test)]
 pub fn load_config_test() -> ServerConfig {
@@ -347,6 +390,30 @@ mod tests {
         assert_eq!(config.jwt_secret, "test-secret");
         assert_eq!(config.port, 42780);
         assert_eq!(config.database_url, "sqlite:/gitforge.db");
+    }
+
+    #[test]
+    fn test_validate_jwt_secret_strength_accepts_strong_secret() {
+        // 64 mixed alphanumeric chars: ~5.5 bits/byte of entropy.
+        let secret = "g8K2mP9xQ4vL7nB3cE6wR1tY5uI0oA8sD2fG4hJ7kL9pO3iU6yT1rE5aS8dF0gH2j";
+        assert!(validate_jwt_secret_strength(secret).is_ok());
+    }
+
+    #[test]
+    fn test_validate_jwt_secret_strength_rejects_short_secret() {
+        let result = validate_jwt_secret_strength("too-short");
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("too short"));
+    }
+
+    #[test]
+    fn test_validate_jwt_secret_strength_rejects_low_entropy_secret() {
+        // 40 repetitions of one byte: long enough to pass the floor but
+        // essentially zero entropy.
+        let secret = "a".repeat(40);
+        let result = validate_jwt_secret_strength(&secret);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("entropy"));
     }
 
     #[test]

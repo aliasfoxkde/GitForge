@@ -6,10 +6,9 @@
 //! - Job assignment and status updates
 //! - Runner management
 
-use gitforge_common::{JobId, PipelineId, PipelineRunId, RepoId, RunnerId, UserId};
-use gitforge_db::models::{Job, Pipeline, PipelineRun, Repository, Runner, RunnerType, User};
+use gitforge_common::{PipelineId, RepoId};
+use gitforge_db::models::{Job, Pipeline, RunnerType};
 use gitforge_db::queries::{JobQueries, PipelineQueries, PipelineRunQueries, RepoQueries, RunnerQueries, UserQueries};
-use gitforge_db::Pool;
 use crate::integration_test_helpers::*;
 
 /// Test repository creation, retrieval, listing, and deletion
@@ -323,6 +322,7 @@ async fn test_multiple_pipelines_per_repo() {
         trigger_type: "push".to_string(),
         config: serde_json::json!({}),
         created_at: chrono::Utc::now(),
+        active: true,
     };
     let pipeline2 = Pipeline {
         id: PipelineId::new(),
@@ -331,6 +331,7 @@ async fn test_multiple_pipelines_per_repo() {
         trigger_type: "tag".to_string(),
         config: serde_json::json!({}),
         created_at: chrono::Utc::now(),
+        active: true,
     };
 
     PipelineQueries::create(&pool, &pipeline1).await.unwrap();
