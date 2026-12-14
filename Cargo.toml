@@ -88,9 +88,9 @@ hex = "0.4"
 reqwest = { version = "0.13", features = ["json"] }
 
 # JWT
-jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 # base64url payload decode for the JWT fast-path (already in the tree via jsonwebtoken)
-base64 = "0.22"
+base64 = "0.23"
 
 # Password hashing
 bcrypt = "0.19"
