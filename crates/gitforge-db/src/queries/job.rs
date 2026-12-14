@@ -1374,4 +1374,28 @@ impl JobQueries {
         }
         Ok(repaired)
     }
+
+    /// Delete terminal jobs older than `retention_days` and their log chunks.
+    /// Returns the number of job rows deleted.
+    pub async fn prune_old_jobs(pool: &Pool, retention_days: i64) -> Result<u64> {
+        let cutoff = (Utc::now() - chrono::Duration::days(retention_days)).to_rfc3339();
+        let mut tx = begin_immediate(pool.pool(), "job retention prune").await?;
+        // Delete log chunks first (largest table, FK-free).
+        sqlx::query(
+            "DELETE FROM job_log_chunks WHERE job_id IN (SELECT id FROM jobs WHERE status IN ('cancelled','succeeded','skipped') AND created_at < ?)",
+        )
+        .bind(&cutoff)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Error::database(format!("prune log chunks: {e}")))?;
+        let result = sqlx::query(
+            "DELETE FROM jobs WHERE status IN ('cancelled','succeeded','skipped') AND created_at < ?",
+        )
+        .bind(&cutoff)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Error::database(format!("prune jobs: {e}")))?;
+        tx.commit().await.map_err(|e| Error::database(format!("prune commit: {e}")))?;
+        Ok(result.rows_affected())
+    }
 }

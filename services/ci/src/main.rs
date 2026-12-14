@@ -1903,6 +1903,19 @@ async fn run_reconciliation_loop(pool: gitforge_db::Pool, metrics: std::sync::Ar
                 .storage_reclaimed_bytes_total
                 .set(total_reclaimed as i64);
         }
+        // Job retention: prune terminal jobs older than the configured
+        // retention window. Runs every reconciliation tick (60s) but the
+        // DELETE is a no-op when nothing is old enough, so the cost is one
+        // indexed scan.
+        let retention_days: i64 = std::env::var("GITFORGE_JOB_RETENTION_DAYS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(7);
+        match gitforge_db::queries::JobQueries::prune_old_jobs(&pool, retention_days).await {
+            Ok(0) => {}
+            Ok(pruned) => tracing::info!(pruned, retention_days, "job retention prune complete"),
+            Err(e) => tracing::warn!(%e, "job retention prune failed"),
+        }
     }
 }
 
