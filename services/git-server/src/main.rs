@@ -210,6 +210,8 @@ async fn main() -> anyhow::Result<()> {
         http_addr.parse::<std::net::SocketAddr>()?,
     ))?;
     socket.listen(1024)?;
+    // socket2 0.6 returns a blocking socket; set nonblocking before handing to tokio
+    socket.set_nonblocking(true)?;
     let http_listener = tokio::net::TcpListener::from_std(socket.into())?;
     tracing::info!(
         "Git HTTP server listening on {} with SO_REUSEPORT",
