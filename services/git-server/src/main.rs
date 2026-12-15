@@ -206,7 +206,7 @@ async fn main() -> anyhow::Result<()> {
     let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
     socket.set_reuse_port(true)?;
     socket.set_reuse_address(true)?;
-    socket.bind(&http_addr.parse::<std::net::SocketAddr>()?)?;
+    socket.bind(&socket2::SockAddr::from(http_addr.parse::<std::net::SocketAddr>()?))?;
     socket.listen(1024)?;
     let http_listener = tokio::net::TcpListener::from_std(socket.into())?;
     tracing::info!(
