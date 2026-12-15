@@ -157,10 +157,9 @@ mod tests {
     #[test]
     fn test_ref_version_record_new() {
         let id = Uuid::new_v4();
-        let repo = RepoId::new();
         let record = RefVersionRecord {
             id,
-            repo_id: Uuid::new_v4(),
+            repo_id: RepoId::new().0,
             ref_name: "refs/heads/main".to_string(),
             tip_commit: "abc123".to_string(),
             pack_id: "pack-001".to_string(),
