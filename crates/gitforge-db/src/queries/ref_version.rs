@@ -3,11 +3,8 @@
 //! Supports the ref version chain for pack reuse across branches.
 
 use crate::connection::{acquire_timed, begin_immediate};
-use crate::queries::shared::*;
 use crate::Pool;
-use chrono::Utc;
 use gitforge_common::{Error, RepoId, Result};
-use sqlx::Row;
 use uuid::Uuid;
 
 #[derive(sqlx::FromRow)]
@@ -69,7 +66,7 @@ impl RefVersionQueries {
         .bind(&ref_name)
         .bind(&tip_commit)
         .bind(&pack_id)
-        .bind(parent_id.as_ref().map(|id| id.to_string()))
+        .bind(parent_id.as_ref().map(Uuid::to_string))
         .execute(&mut *cx)
         .await.map_err(|e| Error::database(format!("ref_version insert failed: {e}")))?;
 
@@ -163,7 +160,7 @@ mod tests {
         let repo = RepoId::new();
         let record = RefVersionRecord {
             id,
-            repo_id: Uuid::new_v4(),
+            repo_id: repo.0,
             ref_name: "refs/heads/main".to_string(),
             tip_commit: "abc123".to_string(),
             pack_id: "pack-001".to_string(),
