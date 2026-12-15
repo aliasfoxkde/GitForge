@@ -3,10 +3,10 @@
 //! Supports the ref version chain for pack reuse across branches.
 
 use crate::connection::{acquire_timed, begin_immediate};
-use crate::Pool;
 use crate::queries::shared::*;
+use crate::Pool;
 use chrono::Utc;
-use gitforge_common::{Error, Result, RepoId};
+use gitforge_common::{Error, RepoId, Result};
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -50,7 +50,8 @@ impl RefVersionQueries {
         .bind(repo_id.0.to_string())
         .bind(&ref_name)
         .fetch_optional(&mut *cx)
-        .await.map_err(|e| Error::database(format!("ref_version query failed: {e}")))?;
+        .await
+        .map_err(|e| Error::database(format!("ref_version query failed: {e}")))?;
 
         let parent_id = current.as_ref().map(|r| r.id);
 
@@ -101,7 +102,8 @@ impl RefVersionQueries {
         .bind(&repo_id_hex)
         .bind(ref_name)
         .fetch_optional(&mut *acquire_timed(pool.pool()).await?)
-        .await.map_err(|e| Error::database(format!("ref_version latest query failed: {e}")))?;
+        .await
+        .map_err(|e| Error::database(format!("ref_version latest query failed: {e}")))?;
 
         Ok(record)
     }
@@ -127,7 +129,8 @@ impl RefVersionQueries {
         .bind(ref_name)
         .bind(limit)
         .fetch_all(&mut *acquire_timed(pool.pool()).await?)
-        .await.map_err(|e| Error::database(format!("ref_version chain query failed: {e}")))?;
+        .await
+        .map_err(|e| Error::database(format!("ref_version chain query failed: {e}")))?;
 
         Ok(records)
     }
@@ -142,7 +145,8 @@ impl RefVersionQueries {
         )
         .bind(pack_id)
         .fetch_all(&mut *acquire_timed(pool.pool()).await?)
-        .await.map_err(|e| Error::database(format!("ref_version by_pack_id query failed: {e}")))?;
+        .await
+        .map_err(|e| Error::database(format!("ref_version by_pack_id query failed: {e}")))?;
 
         Ok(records)
     }

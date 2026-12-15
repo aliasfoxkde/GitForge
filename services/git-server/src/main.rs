@@ -22,6 +22,7 @@ use gitforge_db::Pool;
 use gitforge_events::{EventBus, InMemoryEventBus};
 use gitforge_process::{create_shutdown_flag, spawn_shutdown_handler, wait_for_shutdown};
 use ref_policy::{parse_receive_updates, ReceiveUpdate, RefPolicyDecision};
+use socket2::{Domain, Protocol, Socket, Type};
 use ssh_server::{run_ssh_server, SshServerConfig};
 #[allow(unused_imports)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,7 +30,6 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::time::timeout;
-use socket2::{Domain, Protocol, Socket, Type};
 use tower_http::trace::TraceLayer;
 
 /// Application state shared across handlers
@@ -209,7 +209,10 @@ async fn main() -> anyhow::Result<()> {
     socket.bind(&http_addr.parse::<std::net::SocketAddr>()?)?;
     socket.listen(1024)?;
     let http_listener = tokio::net::TcpListener::from_std(socket.into())?;
-    tracing::info!("Git HTTP server listening on {} with SO_REUSEPORT", http_addr);
+    tracing::info!(
+        "Git HTTP server listening on {} with SO_REUSEPORT",
+        http_addr
+    );
 
     // Spawn HTTP server
     let http_handle = tokio::spawn(async move {

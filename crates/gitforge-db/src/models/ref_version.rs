@@ -53,8 +53,6 @@ impl RefVersion {
     }
 }
 
-
-
 #[cfg(test)]
 mod tests {
     use super::*;

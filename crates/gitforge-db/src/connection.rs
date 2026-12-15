@@ -370,7 +370,10 @@ impl Pool {
         .await
         .map_err(|e| Error::database(format!("failed to connect read pool: {e}")))?;
 
-        Ok(Self { read_pool, write_pool })
+        Ok(Self {
+            read_pool,
+            write_pool,
+        })
     }
 
     /// Create an in-memory pool for testing

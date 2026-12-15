@@ -22,7 +22,10 @@ impl PackCache {
     ///
     /// Scans for .pack files and stores them in CAS by their SHA-256 hash.
     /// Returns the number of packs cached.
-    pub async fn cache_new_packs(&self, repo_path: &Path) -> Result<usize, Box<dyn std::error::Error>> {
+    pub async fn cache_new_packs(
+        &self,
+        repo_path: &Path,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
         let pack_dir = repo_path.join(".git").join("objects").join("pack");
         if !pack_dir.exists() {
             return Ok(0);
@@ -67,8 +70,15 @@ impl PackCache {
     /// Serve a pack from CAS by its SHA-256 hash.
     ///
     /// Returns the pack bytes if found.
-    pub async fn serve_pack(&self, hash: &str) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
-        match self.cas.get(&gitforge_cas::store::BlobHash(hash.to_string())).await {
+    pub async fn serve_pack(
+        &self,
+        hash: &str,
+    ) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
+        match self
+            .cas
+            .get(&gitforge_cas::store::BlobHash(hash.to_string()))
+            .await
+        {
             Ok(bytes) => Ok(Some(bytes)),
             Err(_) => Ok(None),
         }
@@ -77,14 +87,20 @@ impl PackCache {
     /// Find matching packs for a set of wanted objects.
     ///
     /// This is a stub for P2; full implementation requires pack-index parsing.
-    pub async fn find_matching_packs(&self, _wants: &[String]) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    pub async fn find_matching_packs(
+        &self,
+        _wants: &[String],
+    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
         // TODO: Implement pack-index parsing to find packs containing wanted objects
         Ok(vec![])
     }
 
     /// Check if a file is a pack file (.pack or .idx).
     fn is_pack_file(path: &Path) -> bool {
-        matches!(path.extension().and_then(|s| s.to_str()), Some("pack") | Some("idx"))
+        matches!(
+            path.extension().and_then(|s| s.to_str()),
+            Some("pack") | Some("idx")
+        )
     }
 }
 
