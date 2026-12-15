@@ -99,7 +99,6 @@ bcrypt = "0.19"
 git2 = "0.21"
 
 # Utils
-lazy_static = "1.4"
 tempfile = "3"
 socket2 = { version = "0.6", features = ["all"] }
 
