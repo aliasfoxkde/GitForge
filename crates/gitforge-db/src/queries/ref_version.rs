@@ -155,11 +155,11 @@ mod tests {
 
     #[test]
     fn test_ref_version_record_new() {
-        let id = Uuid::new();
+        let id = Uuid::new_v4();
         let repo = RepoId::new();
         let record = RefVersionRecord {
             id,
-            repo_id: Uuid::new(),
+            repo_id: Uuid::new_v4(),
             ref_name: "refs/heads/main".to_string(),
             tip_commit: "abc123".to_string(),
             pack_id: "pack-001".to_string(),
@@ -173,10 +173,10 @@ mod tests {
 
     #[test]
     fn test_ref_version_record_with_parent() {
-        let parent_id = Uuid::new();
+        let parent_id = Uuid::new_v4();
         let record = RefVersionRecord {
-            id: Uuid::new(),
-            repo_id: Uuid::new(),
+            id: Uuid::new_v4(),
+            repo_id: Uuid::new_v4(),
             ref_name: "refs/heads/feature".to_string(),
             tip_commit: "def456".to_string(),
             pack_id: "pack-002".to_string(),

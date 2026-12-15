@@ -71,9 +71,13 @@ impl DeferReasonAllowlist {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static ENV_MUTEX: Mutex<()> = Mutex::new(());
 
     #[test]
     fn test_from_env_defaults_when_unset() {
+        let _guard = ENV_MUTEX.lock().unwrap();
         std::env::remove_var("GITFORGE_DEFER_REASONS");
         let allowlist = DeferReasonAllowlist::from_env();
         assert!(allowlist.is_allowed("pending-approval"));
@@ -82,6 +86,7 @@ mod tests {
 
     #[test]
     fn test_from_env_accepts_explicit_list() {
+        let _guard = ENV_MUTEX.lock().unwrap();
         std::env::set_var("GITFORGE_DEFER_REASONS", "release-gate, manual-trigger");
         let allowlist = DeferReasonAllowlist::from_env();
         assert!(allowlist.is_allowed("release-gate"));
@@ -93,6 +98,7 @@ mod tests {
 
     #[test]
     fn test_from_env_default_keyword_uses_builtins() {
+        let _guard = ENV_MUTEX.lock().unwrap();
         std::env::set_var("GITFORGE_DEFER_REASONS", "default");
         let allowlist = DeferReasonAllowlist::from_env();
         assert!(allowlist.is_allowed("pending-approval"));
@@ -102,6 +108,7 @@ mod tests {
 
     #[test]
     fn test_from_env_ignores_whitespace_and_empty_entries() {
+        let _guard = ENV_MUTEX.lock().unwrap();
         std::env::set_var("GITFORGE_DEFER_REASONS", "  ,release-gate,,  ,");
         let allowlist = DeferReasonAllowlist::from_env();
         assert!(allowlist.is_allowed("release-gate"));
