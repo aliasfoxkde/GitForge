@@ -4,7 +4,7 @@
 //! Enables pack reuse across branches and reduces redundant pack generation.
 
 use gitforge_cas::CasStore;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tracing::{debug, info, warn};
 
 /// Pack cache for storing and retrieving git packs.
