@@ -3,10 +3,9 @@
 //! These tests verify the scheduler's internal logic.
 //! Note: HTTP route tests are limited due to issues with state passing in the router setup.
 
-use gitforge_scheduler::{Scheduler, Priority};
-use gitforge_common::{JobId, PipelineRunId, RepoId, RunnerId};
+use gitforge_scheduler::{Priority, Scheduler};
 use gitforge_db::models::Runner;
-use crate::integration_test_helpers::*;
+use gitforge_common::{JobId, PipelineRunId, RepoId};
 
 /// Test scheduler job enqueuing
 #[tokio::test]
@@ -17,7 +16,7 @@ async fn test_scheduler_enqueue() {
     let run_id = PipelineRunId::new();
     let repo_id = RepoId::new();
 
-    scheduler.enqueue(job_id, run_id, repo_id).await;
+    scheduler.enqueue(job_id, run_id, repo_id).await.expect("enqueue should succeed");
     assert_eq!(scheduler.queue_len().await, 1);
 }
 
@@ -43,7 +42,7 @@ async fn test_scheduler_cancel() {
     let run_id = PipelineRunId::new();
     let repo_id = RepoId::new();
 
-    scheduler.enqueue(job_id, run_id, repo_id).await;
+    scheduler.enqueue(job_id, run_id, repo_id).await.expect("enqueue should succeed");
     assert_eq!(scheduler.queue_len().await, 1);
 
     scheduler.cancel(job_id).await;
@@ -65,7 +64,7 @@ async fn test_scheduler_register_runner() {
     let run_id = PipelineRunId::new();
     let repo_id = RepoId::new();
 
-    scheduler.enqueue(job_id, run_id, repo_id).await;
+    scheduler.enqueue(job_id, run_id, repo_id).await.expect("enqueue should succeed");
     scheduler.process_queue().await;
 
     let assigned = scheduler.is_assigned(job_id).await;
@@ -101,7 +100,7 @@ async fn test_scheduler_runner_offline() {
     let run_id = PipelineRunId::new();
     let repo_id = RepoId::new();
 
-    scheduler.enqueue(job_id, run_id, repo_id).await;
+    scheduler.enqueue(job_id, run_id, repo_id).await.expect("enqueue should succeed");
     scheduler.process_queue().await;
 
     // Job should not be assigned since runner is offline
@@ -137,8 +136,8 @@ async fn test_scheduler_multiple_runners() {
     let run_id = PipelineRunId::new();
     let repo_id = RepoId::new();
 
-    scheduler.enqueue(job_id1, run_id, repo_id).await;
-    scheduler.enqueue(job_id2, run_id, repo_id).await;
+    scheduler.enqueue(job_id1, run_id, repo_id).await.expect("enqueue should succeed");
+    scheduler.enqueue(job_id2, run_id, repo_id).await.expect("enqueue should succeed");
 
     assert_eq!(scheduler.queue_len().await, 2);
 }

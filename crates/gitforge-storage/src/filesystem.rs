@@ -58,6 +58,71 @@ impl FileStorage {
     fn cache_meta_path(&self, key: &CacheKey) -> PathBuf {
         self.cache_dir.join(format!("{}.meta.json", key.hash()))
     }
+
+    /// Evict the oldest cache entries until the cache directory is at or
+    /// below `cap_bytes`, returning the bytes reclaimed.
+    ///
+    /// Cache entries are derived data — a miss only costs a recompute —
+    /// so eviction never risks correctness. Entries are ordered by
+    /// modification time (oldest first); each entry is a `.data` file
+    /// plus a `.meta.json` sibling, and both sizes count toward the
+    /// reclaimed total so the figure matches `disk_usage_bytes`. A cache
+    /// directory at or below the cap is a no-op.
+    pub async fn evict_cache_over(&self, cap_bytes: u64) -> Result<u64> {
+        let total = crate::usage::disk_usage_bytes(&self.cache_dir);
+        if total <= cap_bytes {
+            return Ok(0);
+        }
+        let mut rd = match fs::read_dir(&self.cache_dir).await {
+            Ok(rd) => rd,
+            Err(_) => return Ok(0),
+        };
+        // Collect (mtime, data_size, data_path) for each cache entry.
+        let mut entries: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+        while let Some(entry) = rd
+            .next_entry()
+            .await
+            .map_err(|e| Error::storage(format!("failed to read cache dir: {e}")))?
+        {
+            let path = entry.path();
+            let is_data = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.ends_with(".data"));
+            if !is_data {
+                continue;
+            }
+            let meta = match fs::metadata(&path).await {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            entries.push((modified, meta.len(), path));
+        }
+        // Oldest first; unreadable mtimes sort as oldest (UNIX_EPOCH).
+        entries.sort_by_key(|e| e.0);
+        let mut reclaimed = 0u64;
+        let mut current = total;
+        for (_, data_size, path) in entries {
+            if current <= cap_bytes {
+                break;
+            }
+            let meta_path = path.with_extension("meta.json");
+            let meta_size = match fs::metadata(&meta_path).await {
+                Ok(m) => m.len(),
+                Err(_) => 0,
+            };
+            let _ = fs::remove_file(&path).await;
+            let _ = fs::remove_file(&meta_path).await;
+            let entry_reclaimed = data_size + meta_size;
+            reclaimed += entry_reclaimed;
+            current = current.saturating_sub(entry_reclaimed);
+        }
+        if reclaimed > 0 {
+            tracing::info!("evicted cache entries, reclaimed {reclaimed} bytes");
+        }
+        Ok(reclaimed)
+    }
 }
 
 /// Remove a temporary sibling on ordinary error or future cancellation.
@@ -1071,5 +1136,67 @@ mod tests {
             .unwrap();
         let data2 = ArtifactStore::get(&storage, artifact_id).await.unwrap();
         assert_eq!(data2, b"updated data");
+    }
+
+    /// Stamp a cache entry's data file with an explicit mtime so the
+    /// oldest-first eviction order is deterministic regardless of the
+    /// filesystem's timestamp resolution.
+    fn set_mtime(path: &std::path::Path, when: std::time::SystemTime) {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(when).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_evict_cache_over_is_noop_below_cap() {
+        let dir = tempdir().unwrap();
+        let storage = FileStorage::new(dir.path()).await.unwrap();
+        let key = CacheKey::new(gitforge_common::RepoId::new(), "k", "main");
+        CacheStore::put(&storage, key.clone(), vec![1u8; 100])
+            .await
+            .unwrap();
+
+        // A cap above current usage evicts nothing.
+        let reclaimed = storage.evict_cache_over(1024 * 1024).await.unwrap();
+        assert_eq!(reclaimed, 0);
+        assert!(CacheStore::get(&storage, &key).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_evict_cache_over_removes_oldest_first() {
+        let dir = tempdir().unwrap();
+        let storage = FileStorage::new(dir.path()).await.unwrap();
+
+        // Three entries with distinct data sizes and explicit mtimes so the
+        // oldest-first ordering is deterministic.
+        let now = std::time::SystemTime::now();
+        let hours_ago = |h: u64| now - std::time::Duration::from_secs(h * 3600);
+        let keys: Vec<CacheKey> = (0..3)
+            .map(|i| CacheKey::new(gitforge_common::RepoId::new(), &format!("key-{i}"), "main"))
+            .collect();
+        let data_sizes = [300usize, 200usize, 100usize];
+        for (i, key) in keys.iter().enumerate() {
+            CacheStore::put(&storage, key.clone(), vec![0u8; data_sizes[i]])
+                .await
+                .unwrap();
+            // keys[0] is oldest, keys[2] is newest.
+            set_mtime(&storage.cache_path(key), hours_ago(3 - i as u64));
+        }
+
+        let total = crate::usage::disk_usage_bytes(&storage.cache_dir);
+        let oldest_meta = fs::metadata(storage.cache_meta_path(&keys[0]))
+            .await
+            .unwrap()
+            .len();
+        // A cap just below total-minus-the-oldest-entry forces eviction of
+        // exactly the oldest entry.
+        let cap = total - data_sizes[0] as u64 - oldest_meta;
+        let reclaimed = storage.evict_cache_over(cap).await.unwrap();
+
+        assert_eq!(reclaimed, data_sizes[0] as u64 + oldest_meta);
+        assert!(CacheStore::get(&storage, &keys[0]).await.unwrap().is_none());
+        assert!(CacheStore::get(&storage, &keys[1]).await.unwrap().is_some());
+        assert!(CacheStore::get(&storage, &keys[2]).await.unwrap().is_some());
+        let after = crate::usage::disk_usage_bytes(&storage.cache_dir);
+        assert_eq!(reclaimed, total - after);
     }
 }

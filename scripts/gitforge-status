@@ -188,6 +188,12 @@ for unit in "${units[@]}"; do
     if command -v systemctl >/dev/null 2>&1; then
         sys_pid=$(systemctl show "gitforge@${bin_name}.service" --value --property=ExecMainPID 2>/dev/null || true)
         sys_active=$(systemctl is-active "gitforge@${bin_name}.service" 2>/dev/null) || sys_active="inactive"
+        # A masked system-scope instance is a component this host deliberately
+        # retired (the NAS runner after CI moved to the fedora host). The
+        # masked instance is invisible when the row is resolved at user scope,
+        # so the row would otherwise report a retired component as a broken
+        # one and degrade the verdict on a healthy host.
+        sys_masked=$(systemctl show "gitforge@${bin_name}.service" --value --property=LoadState 2>/dev/null || true)
         if [[ "$sys_active" == active || "$sys_pid" =~ ^[1-9][0-9]*$ ]]; then
             query_unit="gitforge@${bin_name}.service"
             scope_flags=()
@@ -285,6 +291,10 @@ for unit in "${units[@]}"; do
     # stays in the table for visibility.
     retired=false
     [[ "$enabled" == masked ]] && retired=true
+    [[ "${sys_masked:-}" == masked ]] && retired=true
+    if [[ "${sys_masked:-}" == masked && "$enabled" != masked ]]; then
+        enabled="masked"
+    fi
 
     if [[ "$active" != active && "$retired" == false ]]; then
         overall=1

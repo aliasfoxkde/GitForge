@@ -74,7 +74,7 @@ perf: performance improvements
 | Utilities | 85% |
 
 Run `make coverage` for the current numbers; per-crate coverage notes
-live in `docs/planning/IMPROVEMENTS.md`.
+live in `docs/IMPROVEMENTS.md`.
 
 ## Documentation
 

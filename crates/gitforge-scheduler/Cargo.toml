@@ -32,6 +32,9 @@ tokio = { workspace = true, features = ["test-util", "macros"] }
 # Fencing tests backdate a job's liveness proof directly to simulate an
 # execution that stopped reporting before its runner vanished (#243).
 sqlx = { workspace = true }
+# Lock-scope test: a file-backed SQLite DB lets a second connection hold
+# the write lock so the durable lease write stalls observably.
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

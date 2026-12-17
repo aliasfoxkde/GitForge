@@ -91,6 +91,7 @@ mod tests {
             TriggerType::Push,
         );
         let pipeline = PipelineDefinition {
+            trigger_refs: None,
             name: "test".to_string(),
             version: "1.0".to_string(),
             trigger_on: vec![TriggerType::Push],

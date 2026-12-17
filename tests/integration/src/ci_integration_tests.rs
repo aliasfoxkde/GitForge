@@ -7,14 +7,15 @@ use gitforge_common::{
     JobId, JobStatus, PipelineId, PipelineRunId, PipelineStatus, RepoId, RunnerId,
 };
 use gitforge_ci::{
-    CiEngine, DagBuilder, JobGraph, JobNode, JobStateMachine, PipelineDefinition,
-    PipelineExecutor, PipelineTriggerEvent, TriggerType, JobDefinition, StepDefinition,
+    CiEngine, DagBuilder, JobGraph, JobNode, JobStateMachine, JobDefinition,
+    PipelineDefinition, PipelineExecutor, PipelineTriggerEvent, StepDefinition, TriggerType,
 };
 use std::collections::HashMap;
 
 /// Create a simple pipeline definition with two sequential jobs
 fn create_sequential_pipeline() -> PipelineDefinition {
     PipelineDefinition {
+        trigger_refs: None,
         name: "sequential-pipeline".to_string(),
         version: "1.0".to_string(),
         trigger_on: vec![TriggerType::Push],
@@ -35,6 +36,11 @@ fn create_sequential_pipeline() -> PipelineDefinition {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
             JobDefinition {
                 name: "test".to_string(),
@@ -51,6 +57,11 @@ fn create_sequential_pipeline() -> PipelineDefinition {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
         ],
     }
@@ -59,6 +70,7 @@ fn create_sequential_pipeline() -> PipelineDefinition {
 /// Create a parallel pipeline where build and lint can run concurrently
 fn create_parallel_pipeline() -> PipelineDefinition {
     PipelineDefinition {
+        trigger_refs: None,
         name: "parallel-pipeline".to_string(),
         version: "1.0".to_string(),
         trigger_on: vec![TriggerType::Push],
@@ -79,6 +91,11 @@ fn create_parallel_pipeline() -> PipelineDefinition {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
             JobDefinition {
                 name: "lint".to_string(),
@@ -95,6 +112,11 @@ fn create_parallel_pipeline() -> PipelineDefinition {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
             JobDefinition {
                 name: "test".to_string(),
@@ -111,6 +133,11 @@ fn create_parallel_pipeline() -> PipelineDefinition {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
         ],
     }
@@ -269,7 +296,7 @@ async fn test_ci_engine_pipeline_completion() {
     engine.succeed_job(build_job, 0).await.unwrap();
 
     // After build succeeds, test job should become ready
-    let ready = engine.ready_jobs().await;
+    let _ready = engine.ready_jobs().await;
     // Note: The engine doesn't automatically transition jobs,
     // they need to be picked up by scheduler
 }
@@ -315,6 +342,7 @@ async fn test_ci_engine_graph_access() {
 #[test]
 fn test_dag_builder_simple() {
     let pipeline = PipelineDefinition {
+        trigger_refs: None,
         name: "test".to_string(),
         version: "1.0".to_string(),
         trigger_on: vec![],
@@ -335,6 +363,11 @@ fn test_dag_builder_simple() {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
             JobDefinition {
                 name: "test".to_string(),
@@ -351,6 +384,11 @@ fn test_dag_builder_simple() {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
         ],
     };
@@ -401,6 +439,7 @@ fn test_dag_topological_order() {
 fn test_dag_cycle_detection() {
     // Create a pipeline with a cycle: build -> test -> build
     let pipeline = PipelineDefinition {
+        trigger_refs: None,
         name: "cyclic".to_string(),
         version: "1.0".to_string(),
         trigger_on: vec![],
@@ -421,6 +460,11 @@ fn test_dag_cycle_detection() {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
             JobDefinition {
                 name: "b".to_string(),
@@ -437,6 +481,11 @@ fn test_dag_cycle_detection() {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
             JobDefinition {
                 name: "c".to_string(),
@@ -453,6 +502,11 @@ fn test_dag_cycle_detection() {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
         ],
     };
@@ -506,6 +560,7 @@ fn test_dag_dependents() {
 fn test_dag_max_depth() {
     // Pipeline: build -> test -> deploy (depth 2)
     let pipeline = PipelineDefinition {
+        trigger_refs: None,
         name: "depth-test".to_string(),
         version: "1.0".to_string(),
         trigger_on: vec![],
@@ -526,6 +581,11 @@ fn test_dag_max_depth() {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
             JobDefinition {
                 name: "test".to_string(),
@@ -542,6 +602,11 @@ fn test_dag_max_depth() {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
             JobDefinition {
                 name: "deploy".to_string(),
@@ -558,6 +623,11 @@ fn test_dag_max_depth() {
                 timeout: None,
                 retry: None,
                 skip_if: None,
+                volumes: Vec::new(),
+                cache: None,
+                runs_on: Vec::new(),
+                lane: Default::default(),
+                fault: None,
             },
         ],
     };

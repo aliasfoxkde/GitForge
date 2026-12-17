@@ -42,8 +42,6 @@ struct AppState {
     http_client: reqwest::Client,
     dead_letter_pool: Option<Arc<Pool>>,
     shutdown_flag: Arc<AtomicBool>,
-    /// Max concurrent retry tasks to prevent unbounded task accumulation.
-    retry_limit: Arc<tokio::sync::Semaphore>,
 }
 
 /// Process-level semaphore capping concurrent retry tasks.
@@ -140,9 +138,6 @@ async fn main() -> anyhow::Result<()> {
     // Shutdown flag for background loops
     let shutdown_flag = Arc::new(AtomicBool::new(false));
 
-    // Cap concurrent retry tasks to prevent unbounded accumulation during
-    // sustained DB outages.
-    let retry_limit = Arc::new(tokio::sync::Semaphore::new(100));
     let state = AppState {
         http_handler,
         storage: storage.clone(),
@@ -152,7 +147,6 @@ async fn main() -> anyhow::Result<()> {
         http_client: ci_http_client(),
         dead_letter_pool: saved_db_pool.clone(),
         shutdown_flag: shutdown_flag.clone(),
-        retry_limit: retry_limit.clone(),
     };
 
     if state.ci_trigger_url.is_none() || state.ci_trigger_token.is_none() {
@@ -164,7 +158,8 @@ async fn main() -> anyhow::Result<()> {
     if state.db_pool.is_some() && state.ci_trigger_url.is_some() && state.ci_trigger_token.is_some()
     {
         let delivery_state = state.clone();
-        // TODO: cap concurrent retry tasks per process (max 100)
+        // Retry tasks are capped by RETRY_LIMIT semaphore (100 permits) in
+        // persist_ci_trigger; this loop is the single delivery consumer.
         tokio::spawn(async move { ci_delivery_loop(delivery_state).await });
         // Dead letter cleanup runs hourly; pool is None when DB is not configured.
         if let Some(pool) = state.dead_letter_pool.clone() {
@@ -762,10 +757,7 @@ fn read_dead_letter_max_duration_from_env() -> std::time::Duration {
 ///
 /// Runs once per hour while the git-server process is alive. Errors are
 /// logged and retried on the next pass — the task never stops the server.
-async fn dead_letter_cleanup_loop(
-    pool: Arc<gitforge_db::Pool>,
-    shutdown: Arc<AtomicBool>,
-) {
+async fn dead_letter_cleanup_loop(pool: Arc<gitforge_db::Pool>, shutdown: Arc<AtomicBool>) {
     const PURGE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600); // 1 hour
     const PURGE_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 86400); // 30 days
 
@@ -853,7 +845,12 @@ async fn persist_ci_trigger(
                     // semaphore. The permit guard is moved into the spawned task
                     // so it is released when the task completes (success, failure,
                     // or dead-letter expiry), allowing the next retry to proceed.
-                    let permit = RETRY_LIMIT.acquire().await.unwrap();
+                    let Ok(permit) = RETRY_LIMIT.acquire().await else {
+                        tracing::error!(
+                            "retry semaphore closed; cannot spawn background redelivery"
+                        );
+                        return Err(attempt);
+                    };
                     tokio::spawn(async move {
                         let _permit = permit; // guard: drop releases permit
                         let deadline = std::time::Instant::now() + max_duration;
@@ -1152,6 +1149,19 @@ pub async fn graceful_shutdown_delay() {
 mod tests {
     use super::*;
     use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
+
+    /// Acquire timeout for the pools these tests open.
+    ///
+    /// The storm tests below hold a database write lock for tens of seconds
+    /// on purpose, and the workspace runs its tests with a small thread
+    /// count. A sibling test that opens a fresh pool while a storm is
+    /// running can therefore wait longer than the production 10 s bound for
+    /// a healthy database, and fail with `pool timed out while waiting for
+    /// an open connection` even though nothing is wrong with the database.
+    /// The bound is the caller's to choose, so these tests choose one that
+    /// survives the contention they themselves create.
+    const TEST_POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(60);
 
     // Tests below mutate the process-wide `GIT_ROOT` environment variable,
     // which races across parallel test threads. A dedicated mutex scopes the
@@ -1365,9 +1375,12 @@ mod tests {
     #[tokio::test]
     async fn test_enqueue_ci_event_skips_all_zero_new_hash() {
         let dir = tempfile::tempdir().expect("temporary database directory");
-        let pool = Pool::new(&dir.path().join("events.db").display().to_string())
-            .await
-            .expect("create database pool");
+        let pool = Pool::new_with_acquire_timeout(
+            &dir.path().join("events.db").display().to_string(),
+            TEST_POOL_ACQUIRE_TIMEOUT,
+        )
+        .await
+        .expect("create database pool");
         pool.migrate().await.expect("migrate database");
         let repo_id = RepoId::new();
 
@@ -1427,9 +1440,12 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);
-        let pool = gitforge_db::Pool::new(&format!("sqlite:{}?mode=rwc", path.display()))
-            .await
-            .expect("storm test pool must open");
+        let pool = gitforge_db::Pool::new_with_acquire_timeout(
+            &format!("sqlite:{}?mode=rwc", path.display()),
+            TEST_POOL_ACQUIRE_TIMEOUT,
+        )
+        .await
+        .expect("storm test pool must open");
         pool.migrate().await.expect("storm test schema must create");
         (pool, path)
     }
