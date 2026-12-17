@@ -37,6 +37,7 @@ rand = "0.10"
 # gzip) whenever the client's negotiation crosses its compression threshold.
 flate2 = "1.1"
 tempfile = { workspace = true }
+socket2 = { workspace = true }
 
 [lints]
 workspace = true

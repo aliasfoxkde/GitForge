@@ -229,7 +229,7 @@ impl<S: StorageBackend> HttpGitHandler<S> {
             // refuses to send depth requests unless the server lists
             // `shallow` ("Server does not support shallow clients"), even
             // though the real git-upload-pack child fully implements it.
-            "multi_ack_detailed no-done side-band-64k ofs-delta shallow deepen-relative agent=gitforge/0.1.0"
+            "multi_ack_detailed no-done side-band-64k ofs-delta shallow deepen-relative packfile-uri agent=gitforge/0.1.0"
         }
         .to_string();
         // Clone/fetch need the HEAD symref to pick the default branch;

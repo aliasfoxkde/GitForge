@@ -4,10 +4,7 @@
 
 use crate::connection::{acquire_timed, begin_immediate};
 use crate::Pool;
-use crate::queries::shared::*;
-use chrono::Utc;
-use gitforge_common::{Error, Result, RepoId};
-use sqlx::Row;
+use gitforge_common::{Error, RepoId, Result};
 use uuid::Uuid;
 
 #[derive(sqlx::FromRow)]
@@ -37,25 +34,26 @@ impl RefVersionQueries {
         tip_commit: String,
         pack_id: String,
     ) -> Result<RefVersionRecord> {
-        let mut cx = begin_immediate(pool).await?;
+        let mut cx = begin_immediate(pool.pool(), "ref_version upsert").await?;
 
         // 1. Find the current latest version for this ref
-        let current = sqlx::query_as::<_, Option<RefVersionRecord>>(
+        let current = sqlx::query_as::<_, RefVersionRecord>(
             r#"SELECT id, repo_id, ref_name, tip_commit, pack_id, parent_ref_version_id
                FROM ref_versions
                WHERE repo_id = ? AND ref_name = ?
                ORDER BY created_at DESC
                LIMIT 1"#,
         )
-        .bind(repo_id.0)
+        .bind(repo_id.0.to_string())
         .bind(&ref_name)
         .fetch_optional(&mut *cx)
-        .await?;
+        .await
+        .map_err(|e| Error::database(format!("ref_version query failed: {e}")))?;
 
         let parent_id = current.as_ref().map(|r| r.id);
 
         // 2. Insert the new version
-        let new_id = Uuid::new();
+        let new_id = Uuid::new_v4();
         let new_id_hex = new_id.to_string();
         let repo_id_hex = repo_id.0.to_string();
 
@@ -68,27 +66,18 @@ impl RefVersionQueries {
         .bind(&ref_name)
         .bind(&tip_commit)
         .bind(&pack_id)
-        .bind(parent_id.as_ref().map(|id| id.to_string()))
+        .bind(parent_id.as_ref().map(Uuid::to_string))
         .execute(&mut *cx)
-        .await?;
+        .await.map_err(|e| Error::database(format!("ref_version insert failed: {e}")))?;
 
-        // 3. Update the current latest version's unique constraint won't matter
-        //    since the new row already satisfies it (it replaces the old one)
-        //    In practice the UNIQUE (repo_id, ref_name) constraint on the table
-        //    would need a partial index or trigger to allow multiple versions.
-        //    The migration handles this with the UNIQUE constraint — only one
-        //    latest version per ref is enforced at the schema level.
-
-        // 4. Return the new record
+        // 3. Return the new record
         Ok(RefVersionRecord {
             id: new_id,
-            repo_id: Uuid::parse_str(&repo_id_hex).map_err(|_| {
-                Error::database(format!("invalid repo_id in ref version: {}", repo_id.0))
-            })?,
+            repo_id: repo_id.0,
             ref_name,
             tip_commit,
             pack_id,
-            parent_ref_version_id,
+            parent_ref_version_id: parent_id,
         })
     }
 
@@ -109,8 +98,9 @@ impl RefVersionQueries {
         )
         .bind(&repo_id_hex)
         .bind(ref_name)
-        .fetch_optional(&mut *acquire_timed(pool).await?)
-        .await?;
+        .fetch_optional(&mut *acquire_timed(pool.pool()).await?)
+        .await
+        .map_err(|e| Error::database(format!("ref_version latest query failed: {e}")))?;
 
         Ok(record)
     }
@@ -135,8 +125,9 @@ impl RefVersionQueries {
         .bind(&repo_id_hex)
         .bind(ref_name)
         .bind(limit)
-        .fetch_all(&mut *acquire_timed(pool).await?)
-        .await?;
+        .fetch_all(&mut *acquire_timed(pool.pool()).await?)
+        .await
+        .map_err(|e| Error::database(format!("ref_version chain query failed: {e}")))?;
 
         Ok(records)
     }
@@ -150,8 +141,9 @@ impl RefVersionQueries {
                ORDER BY created_at DESC"#,
         )
         .bind(pack_id)
-        .fetch_all(&mut *acquire_timed(pool).await?)
-        .await?;
+        .fetch_all(&mut *acquire_timed(pool.pool()).await?)
+        .await
+        .map_err(|e| Error::database(format!("ref_version by_pack_id query failed: {e}")))?;
 
         Ok(records)
     }
@@ -164,11 +156,10 @@ mod tests {
 
     #[test]
     fn test_ref_version_record_new() {
-        let id = Uuid::new();
-        let repo = RepoId::new();
+        let id = Uuid::new_v4();
         let record = RefVersionRecord {
             id,
-            repo_id: Uuid::new(),
+            repo_id: RepoId::new().0,
             ref_name: "refs/heads/main".to_string(),
             tip_commit: "abc123".to_string(),
             pack_id: "pack-001".to_string(),
@@ -182,10 +173,10 @@ mod tests {
 
     #[test]
     fn test_ref_version_record_with_parent() {
-        let parent_id = Uuid::new();
+        let parent_id = Uuid::new_v4();
         let record = RefVersionRecord {
-            id: Uuid::new(),
-            repo_id: Uuid::new(),
+            id: Uuid::new_v4(),
+            repo_id: Uuid::new_v4(),
             ref_name: "refs/heads/feature".to_string(),
             tip_commit: "def456".to_string(),
             pack_id: "pack-002".to_string(),
