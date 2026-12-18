@@ -7,7 +7,6 @@
 //! - Lower-level packs retained for readers slightly behind
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -70,6 +69,7 @@ impl Default for CompactionConfig {
 
 /// Background pack compaction service
 pub struct CompactionService {
+    #[allow(dead_code)]
     cas: CasStore,
     config: CompactionConfig,
     /// Pack metadata indexed by hash
@@ -227,7 +227,7 @@ impl CompactionService {
 
         // Generate a new hash for the compacted pack
         // In real implementation, this would be the hash of the merged pack content
-        let new_hash = format!("compacted-{:x}", total_size);
+        let new_hash = format!("compacted-{total_size:x}");
 
         // Register the new pack
         let new_metadata = PackMetadata {
