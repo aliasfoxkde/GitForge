@@ -91,3 +91,4 @@ releases/
 
 # Scratch/temp dirs kept in the repo but never tracked.
 tmp/
+.worktrees/

@@ -840,6 +840,87 @@
           }
         }
       }
+    },
+    "/api/cron-schedules": {
+      "get": {
+        "operationId": "listcronscchedules",
+        "tags": [
+          "cron"
+        ],
+        "summary": "List cron schedules",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "createcronschedule",
+        "tags": [
+          "cron"
+        ],
+        "summary": "Create a cron schedule",
+        "responses": {
+          "201": {
+            "description": "Created"
+          }
+        }
+      }
+    },
+    "/api/cron-schedules/{id}": {
+      "get": {
+        "operationId": "getcronschedule",
+        "tags": [
+          "cron"
+        ],
+        "summary": "Get a cron schedule",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "updatecronschedule",
+        "tags": [
+          "cron"
+        ],
+        "summary": "Update a cron schedule",
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deletecronschedule",
+        "tags": [
+          "cron"
+        ],
+        "summary": "Delete a cron schedule",
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          }
+        }
+      }
     }
   },
   "components": {

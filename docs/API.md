@@ -577,6 +577,21 @@ run row is recorded as `cancelled`. If the pipeline's stored definition
 is unusable the endpoint returns 422, and CI delegation failures return
 502 without persisting a phantom job.
 
+#### Cron Schedules
+
+```
+GET    /api/cron-schedules
+POST   /api/cron-schedules
+GET    /api/cron-schedules/{id}
+PUT    /api/cron-schedules/{id}
+DELETE /api/cron-schedules/{id}
+```
+
+Manage scheduled pipeline triggers. Each schedule binds a cron expression
+(6-field: second minute hour day-of-month month day-of-week, or 7 with
+year) to a pipeline and repository. The CI service evaluates due
+schedules every 60 seconds and creates durable trigger requests.
+
 ## Metrics
 
 ```
