@@ -110,6 +110,9 @@ jobs:
             if [ -n "$RUN_ID" ] && [ "$RUN_ID" != "null" ]; then
               {
                 echo "run_id=$RUN_ID"
+                # Recorded on every path: the poll step can re-resolve the run
+                # by commit if the id is not visible to the API.
+                echo "commit=$NEW_HASH"
                 echo "status=enqueued"
               } >> "$GITHUB_OUTPUT"
               echo "Successfully enqueued pipeline run $RUN_ID"
@@ -209,12 +212,26 @@ jobs:
               "$STATUS_URL" || true)
             case "$POLL_HTTP" in
               200) ;;
-              401|403)
+             401|403)
                 echo "GitForge rejected the status credential (HTTP $POLL_HTTP) for run $RUN_ID; fix GITFORGE_API_TOKEN — this is not a missing run" >&2
                 echo "terminal_status=auth_error" >> "$GITHUB_OUTPUT"
                 exit 2
                 ;;
-              *)
+             404)
+                # The API does not know this id (not yet visible, or not a
+                # run id at all). Re-resolve by commit instead of polling a
+                # nonexistent run for the whole deadline.
+                if [ -z "$COMMIT" ]; then
+                  echo "GitForge API has no run $RUN_ID (HTTP 404) and no commit to re-resolve it" >&2
+                  echo "terminal_status=missing_run" >> "$GITHUB_OUTPUT"
+                  exit 1
+                fi
+                echo "GitForge API has no run $RUN_ID (HTTP 404); re-resolving by commit $COMMIT"
+                RUN_ID=""
+                sleep "$GITFORGE_POLL_INTERVAL_SECONDS"
+                continue
+                ;;
+             *)
                 # Transient API failure (5xx, network): retry until deadline.
                 if [ "$(date +%s)" -ge "$deadline" ]; then
                   echo "GitForge API unreachable (HTTP ${POLL_HTTP:-none}); last status unknown within ${GITFORGE_POLL_TIMEOUT_SECONDS}s" >&2
