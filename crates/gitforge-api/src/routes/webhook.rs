@@ -688,8 +688,7 @@ async fn trigger_pipeline(
                                         Json(WebhookTriggerResponse {
                                             success: true,
                                             message: format!(
-                                                "Pipeline already queued for ref '{}'",
-                                                event_ref
+                                                "Pipeline already queued for ref '{event_ref}'"
                                             ),
                                             pipeline_id: Some(pipeline_id),
                                         }),
@@ -811,7 +810,7 @@ async fn trigger_pipeline(
                 StatusCode::OK,
                 Json(WebhookTriggerResponse {
                     success: true,
-                    message: format!("Pipeline triggered for ref '{}'", event_ref),
+                    message: format!("Pipeline triggered for ref '{event_ref}'"),
                     pipeline_id: Some(pipeline_id),
                 }),
             )
