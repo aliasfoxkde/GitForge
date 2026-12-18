@@ -82,7 +82,7 @@ trigger_on:
 environment: {}
 jobs:
   - name: detect-changes
-    image: dsc-ci-rust:19
+    image: dsc-ci-rust:20
     steps:
       - name: Enumerate changed files and classify
         # Populates CI_CHANGE_* vars used by downstream skip_if conditions.
@@ -91,7 +91,7 @@ jobs:
     timeout: 5m
 
   - name: lint
-    image: dsc-ci-rust:19
+    image: dsc-ci-rust:20
     needs: [detect-changes]
     steps:
       - name: Shellcheck (including extensionless ops scripts)
@@ -151,7 +151,7 @@ jobs:
     timeout: 10m
 
   - name: fmt
-    image: dsc-ci-rust:19
+    image: dsc-ci-rust:20
     needs: [lint]
     # Capability matching, exercised on the canonical pipeline: this job is
     # only schedulable on a runner whose advertised labels cover both
@@ -176,7 +176,7 @@ jobs:
     timeout: 15m
 
   - name: clippy
-    image: dsc-ci-rust:19
+    image: dsc-ci-rust:20
     needs: [fmt]
     cache:
       # Compiled-artifact cache: the runner bind-mounts a host directory
@@ -201,7 +201,7 @@ jobs:
     timeout: 60m
 
   - name: test
-    image: dsc-ci-rust:19
+    image: dsc-ci-rust:20
     needs: [clippy]
     cache:
       # Compiled-artifact cache: the runner bind-mounts a host directory
@@ -235,7 +235,7 @@ jobs:
     timeout: 90m
 
   - name: docker-integration
-    image: dsc-ci-rust:19
+    image: dsc-ci-rust:20
     needs: [test]
     cache:
       # Compiled-artifact cache: the runner bind-mounts a host directory
@@ -285,7 +285,7 @@ jobs:
     timeout: 30m
 
   - name: coverage
-    image: dsc-ci-rust:19
+    image: dsc-ci-rust:20
     needs: [docker-integration]
     cache:
       # Compiled-artifact cache: the runner bind-mounts a host directory
@@ -388,7 +388,7 @@ jobs:
     timeout: 90m
 
   - name: fuzz
-    image: dsc-ci-rust:19
+    image: dsc-ci-rust:20
     needs: [coverage]
     skip_if: '[[ "$CI_CHANGE_INCLUDE_CODE" == "1" || "$CI_CHANGE_INCLUDE_CRATES" == "1" ]]'
     steps:
@@ -423,7 +423,7 @@ jobs:
   - name: release-contract
     # The CI image already ships python3; reusing it avoids a second
     # image pull per run.
-    image: dsc-ci-rust:19
+    image: dsc-ci-rust:20
     needs: [coverage]
     steps:
       - name: Verify release bundle contract
