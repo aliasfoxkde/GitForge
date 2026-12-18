@@ -262,7 +262,7 @@ impl<S: StorageBackend> HttpGitHandler<S> {
                 if let (Some(name), Some(target)) = (reference.name().ok(), reference.target()) {
                     if name.starts_with("refs/") && !name.contains("^{}") {
                         // For push operations, only advertise trunk branches
-                        if is_push && !trunk_branches.iter().any(|t| name == *t) {
+                        if is_push && !trunk_branches.contains(&name) {
                             continue;
                         }
                         let ref_line = if advertised_ref {
