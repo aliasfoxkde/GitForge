@@ -13,10 +13,10 @@ gitforge-ai = { path = "../gitforge-ai" }
 gitforge-graph = { path = "../gitforge-graph" }
 
 # CLI framework
-clap = { workspace = true, features = ["derive"] }
-tokio = { version = "1", features = ["full"] }
-reqwest = { version = "0.13", features = ["json"] }
-serde = { version = "1", features = ["derive"] }
+clap = { workspace = true }
+tokio = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
 serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

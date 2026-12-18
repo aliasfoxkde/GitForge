@@ -105,7 +105,7 @@ impl CompactionService {
             size = metadata.size_bytes,
             "registered pack in compaction hierarchy"
         );
-        
+
         pack_metadata.insert(metadata.hash.clone(), metadata);
         Ok(())
     }
@@ -113,7 +113,7 @@ impl CompactionService {
     /// Check if compaction is needed at any level
     pub async fn needs_compaction(&self) -> bool {
         let level_stats = self.level_stats.read().await;
-        
+
         // Check L0 threshold
         if let Some((count, _)) = level_stats.get(&PackLevel::L0) {
             if *count >= self.config.l0_threshold {
@@ -127,7 +127,8 @@ impl CompactionService {
                 if *count > 0 {
                     let avg_size = *total_size as f64 / *count as f64;
                     // If average size is below threshold, might need compaction
-                    if avg_size < 1_000_000.0 { // 1MB threshold
+                    if avg_size < 1_000_000.0 {
+                        // 1MB threshold
                         return true;
                     }
                 }
@@ -150,7 +151,7 @@ impl CompactionService {
 
         // Get L0 packs that need compaction
         let l0_packs = self.get_packs_at_level(PackLevel::L0).await;
-        
+
         if l0_packs.len() < self.config.l0_threshold {
             debug!("L0 pack count below threshold, skipping compaction");
             return Ok(outcome);
@@ -261,10 +262,10 @@ impl CompactionService {
     pub async fn start_worker(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(self.config.check_interval);
-            
+
             loop {
                 interval.tick().await;
-                
+
                 if let Err(e) = self.compact().await {
                     warn!(error = %e, "compaction cycle failed");
                 }

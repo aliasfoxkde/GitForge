@@ -246,3 +246,29 @@ See `docs/FORMAL_VERIFICATION_ANALYSIS.md` for full specification.
 ---
 
 *Analysis completed 2026-11-27. All techniques are proven in production or benchmark environments. Priorities are ordered by expected impact / effort ratio.*
+
+---
+
+## 6. Execution Status (2026-12-18)
+
+### Completed
+
+| Phase | Tasks | Status |
+|-------|-------|--------|
+| 1 Quick Wins | 1 dashboard single-query, 2 read/write pools, 3 job-log batch insert, 4 SO_REUSEPORT | Done (commits through `fc8b7bf6`) |
+| 2 Medium Effort | 5 pack store + reuse, 6 CI trigger coalescing, 7 JWT fast-path, 8 packfile-uri | Done |
+| 3 Architectural | 9 ref version metadata store, 10 background compaction, 11 trunk-based push negotiation | Done (`d157dfac`, `71d49c87`, ref-version store) |
+
+### Deferred: Task 12 — io_uring integration
+
+Decision: **deferred**, not dropped. Rationale:
+
+- The source analysis itself ranks it "Lower-ROI (Complex, incremental gain)": it requires a `rustix` + `io-uring` rewrite of the entire I/O path, and its 2-4x throughput claim only materializes "at very high connection counts."
+- GitForge's deployment is a 3-node LAN (coordinator + Fedora runner + T5500) with bounded concurrent pipelines; observed pressure comes from NAS I/O contention and queue stalls, which tasks 1-11 plus the storage-bound/pressure-gauge work (`68393c7d`, `e218a5b3`) already target.
+- A production I/O-path rewrite carries regression risk disproportionate to the expected gain at current load.
+
+Revisit criteria: sustained connection counts where tokio's epoll path measurably saturates (p95 accept-to-first-byte degradation under load, or scheduler starvation visible in the pressure gauges). At that point the rewrite should be scoped against the CAS/store I/O path first, behind a feature flag.
+
+### Phase 4 — Formal verification
+
+Six Lean 4 spec files exist under `lean/src/` (dag, job_state, event, git_protocol, ci_engine, review). Lean is not installed on the build host; `.github/workflows/lean-check.yml` runs `lake build` + `lake check` when the toolchain is available. Proofs remain pending toolchain installation — infrastructure is complete.

@@ -610,6 +610,36 @@ mod tests {
         assert!(state.succeed(0).is_err());
     }
 
+    // `skip_if` conditions that evaluate to false end the job as Skipped:
+    // terminal, reachable from Pending and Queued, and never from a job
+    // that already started running.
+    #[test]
+    fn test_skip_from_pending_is_terminal() {
+        let mut state = JobStateMachine::new(JobId::new());
+        state.skip().unwrap();
+        assert_eq!(state.status(), JobStatus::Skipped);
+        assert!(state.is_terminal());
+    }
+
+    #[test]
+    fn test_skip_from_queued_is_terminal() {
+        let mut state = JobStateMachine::new(JobId::new());
+        state.queue().unwrap();
+        state.skip().unwrap();
+        assert_eq!(state.status(), JobStatus::Skipped);
+        assert!(state.is_terminal());
+    }
+
+    #[test]
+    fn test_skip_is_rejected_once_running() {
+        let mut state = JobStateMachine::new(JobId::new());
+        state.queue().unwrap();
+        state.assign(RunnerId::new()).unwrap();
+        state.start().unwrap();
+        assert!(state.skip().is_err());
+        assert_eq!(state.status(), JobStatus::Running);
+    }
+
     // A mirror restored at `Running` is the shape a control-plane restart
     // leaves behind: the durable row says the job was running when the
     // process died. The completion consumer replays the dispatch

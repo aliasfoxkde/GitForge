@@ -39,8 +39,11 @@ impl SchedulingPolicy for SimplePolicy {
             return None;
         }
 
-        // Select the runner with most available capacity
-        // In a real implementation, we'd track actual load
+        // Capacity-based heuristic (audit 6.7, intentional): among online
+        // runners with spare capacity, prefer the one with the most. Actual
+        // load tracking is out of scope — lease/fencing in the assigner
+        // already prevents double-assignment, and per-runner load is
+        // observable through the capacity gauge.
         let best = available.iter().max_by_key(|r| r.capacity)?;
 
         Some(best.id)

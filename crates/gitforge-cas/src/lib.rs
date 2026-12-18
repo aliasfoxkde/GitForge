@@ -8,6 +8,8 @@ pub mod compaction;
 pub mod store;
 pub mod workspace;
 
-pub use compaction::{CompactionConfig, CompactionOutcome, CompactionService, PackLevel, PackMetadata};
+pub use compaction::{
+    CompactionConfig, CompactionOutcome, CompactionService, PackLevel, PackMetadata,
+};
 pub use store::{CasStore, SweepOutcome};
 pub use workspace::{WorkspaceHandle, WorkspaceManager};

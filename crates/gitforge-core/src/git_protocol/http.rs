@@ -256,7 +256,7 @@ impl<S: StorageBackend> HttpGitHandler<S> {
         // Clone/fetch still advertise all refs.
         let is_push = service == "git-receive-pack";
         let trunk_branches = ["refs/heads/main", "refs/heads/master"];
-        
+
         if let Ok(refs) = repo.references() {
             for reference in refs.flatten() {
                 if let (Some(name), Some(target)) = (reference.name().ok(), reference.target()) {
