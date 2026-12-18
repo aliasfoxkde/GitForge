@@ -1382,6 +1382,7 @@ dependencies = [
 name = "gitforge-cas"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "gitforge-common",
  "gitforge-db",
  "hex",
