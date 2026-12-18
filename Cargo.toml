@@ -69,6 +69,9 @@ uuid = { version = "1.10", features = ["v4", "serde"] }
 # Time
 chrono = { version = "0.4", features = ["serde"] }
 
+# Cron expression parsing/validation (cron-schedules API + firing ticker)
+cron = "0.15"
+
 # Error handling
 anyhow = "1.0"
 thiserror = "2.0"

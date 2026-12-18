@@ -10,6 +10,7 @@ use axum::{
     routing::get,
     Json, Router,
 };
+use base64::Engine as _;
 use gitforge_common::JobId;
 use gitforge_db::{
     queries::{JobQueries, PipelineRunQueries, RepoQueries},
@@ -17,8 +18,24 @@ use gitforge_db::{
 };
 use gitforge_storage::{Artifact, ArtifactId, ArtifactStore, FileStorage};
 use serde::{Deserialize, Serialize};
+use sha2::Digest as _;
 use std::sync::Arc;
 use uuid::Uuid;
+
+/// Request to upload an artifact manually.
+///
+/// `data` is base64-encoded artifact bytes. The 1 MiB router body limit
+/// bounds the encoded payload, so the decoded artifact is at most ~750 KiB.
+#[derive(Debug, Deserialize)]
+pub struct UploadArtifactRequest {
+    pub job_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    pub data: String,
+}
 
 /// Artifact response
 #[derive(Debug, Serialize, Deserialize)]
@@ -35,7 +52,7 @@ pub struct ArtifactResponse {
 /// Artifact routes
 pub fn artifact_routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
     Router::new()
-        .route("/artifacts", get(list_artifacts))
+        .route("/artifacts", get(list_artifacts).post(upload_artifact))
         .route("/artifacts/{id}", get(get_artifact).delete(delete_artifact))
         .route("/artifacts/{id}/content", get(get_artifact_content))
         .route("/jobs/{job_id}/artifacts", get(get_job_artifacts))
@@ -92,6 +109,110 @@ fn artifact_to_response(artifact: &Artifact) -> ArtifactResponse {
         checksum: artifact.checksum.clone(),
         size_bytes: artifact.size_bytes,
         created_at: artifact.created_at.to_rfc3339(),
+    }
+}
+
+/// Upload an artifact manually.
+///
+/// The caller must own the job's repository (or be admin/maintainer).
+/// Bytes are base64-encoded in the JSON body; the checksum is computed
+/// server-side so a client cannot claim a false digest.
+async fn upload_artifact(
+    user: AuthenticatedUser,
+    Extension(pool): Extension<Arc<Pool>>,
+    Extension(storage): Extension<Arc<FileStorage>>,
+    Json(request): Json<UploadArtifactRequest>,
+) -> impl IntoResponse {
+    tracing::debug!("upload artifact for job: {}", request.job_id);
+
+    let job_id = match Uuid::parse_str(&request.job_id) {
+        Ok(uuid) => JobId::from(uuid),
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "invalid_id".to_string(),
+                    message: "Invalid job ID format".to_string(),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    if let Err(status) = authorize_job(&pool, &user, job_id).await {
+        return (
+            status,
+            Json(ErrorResponse {
+                error: "not_found".to_string(),
+                message: "Job not found".to_string(),
+            }),
+        )
+            .into_response();
+    }
+
+    if request.name.is_empty()
+        || request.name.len() > 256
+        || request.name.contains('\0')
+        || request.name.contains("..")
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "invalid_artifact_name".to_string(),
+                message: "Artifact name must be 1-256 characters without '..' or NUL".to_string(),
+            }),
+        )
+            .into_response();
+    }
+
+    let data = match base64::engine::general_purpose::STANDARD.decode(&request.data) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "invalid_base64".to_string(),
+                    message: "Artifact data must be valid base64".to_string(),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(&data);
+    let checksum = hex::encode(hasher.finalize());
+
+    let artifact_id = ArtifactId::new();
+    let artifact = Artifact {
+        id: artifact_id,
+        job_id,
+        name: request.name.clone(),
+        path: request
+            .path
+            .unwrap_or_else(|| format!("gitforge://artifact/{artifact_id}")),
+        checksum,
+        size_bytes: data.len() as u64,
+        content_type: request.content_type,
+        created_at: chrono::Utc::now(),
+    };
+
+    match storage.put(&artifact, &data).await {
+        Ok(()) => {
+            let response = artifact_to_response(&artifact);
+            (StatusCode::CREATED, Json(response)).into_response()
+        }
+        Err(e) => {
+            tracing::error!(%e, %job_id, "failed to persist uploaded artifact");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "storage_error".to_string(),
+                    message: e.to_string(),
+                }),
+            )
+                .into_response()
+        }
     }
 }
 

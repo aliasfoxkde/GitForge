@@ -34,6 +34,62 @@ fn trigger_client_timeout() -> Duration {
     gitforge_common::CI_TRIGGER_CORRELATION_WINDOW + CI_TRIGGER_TIMEOUT_MARGIN
 }
 
+/// Event kinds a webhook delivery can carry.
+///
+/// The kind is derived from the payload's explicit fields (a `tag`, a
+/// `pull_request`) or the optional `event` discriminator. It selects both
+/// the CI trigger type the run should produce and the git ref the run is
+/// attributed to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebhookEventKind {
+    Push,
+    Tag,
+    PullRequest,
+    Manual,
+}
+
+impl WebhookEventKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WebhookEventKind::Push => "push",
+            WebhookEventKind::Tag => "tag",
+            WebhookEventKind::PullRequest => "pull_request",
+            WebhookEventKind::Manual => "manual",
+        }
+    }
+
+    /// The CI engine trigger type this webhook delivery should produce.
+    pub fn trigger_type(&self) -> gitforge_ci::pipeline::TriggerType {
+        match self {
+            WebhookEventKind::Push => gitforge_ci::pipeline::TriggerType::Push,
+            WebhookEventKind::Tag => gitforge_ci::pipeline::TriggerType::Tag,
+            WebhookEventKind::PullRequest => gitforge_ci::pipeline::TriggerType::PullRequest,
+            WebhookEventKind::Manual => gitforge_ci::pipeline::TriggerType::Manual,
+        }
+    }
+}
+
+/// Pull request details carried by a `pull_request` webhook delivery.
+///
+/// Every field is optional: providers disagree on payload shapes, and the
+/// run only needs the head commit, which the payload's `commit_hash`
+/// already carries.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct WebhookPullRequestEvent {
+    /// Provider action ("opened", "synchronize", "closed", ...).
+    #[serde(default)]
+    pub action: Option<String>,
+    /// Head commit the pull request points at, when the provider sends it.
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    /// Base ref the pull request targets.
+    #[serde(default)]
+    pub base_ref: Option<String>,
+    /// Pull request number, when the provider sends it.
+    #[serde(default)]
+    pub number: Option<i64>,
+}
+
 /// Webhook payload for triggering a pipeline
 #[derive(Debug, Deserialize, Serialize)]
 pub struct WebhookTriggerPayload {
@@ -41,7 +97,9 @@ pub struct WebhookTriggerPayload {
     pub repo_id: String,
     /// Commit hash
     pub commit_hash: String,
-    /// Branch name
+    /// Branch name. Omitted for tag and workflow_dispatch deliveries, where
+    /// the event's own ref identifies the run.
+    #[serde(default)]
     pub branch: String,
     /// Previous commit hash when supplied by the webhook provider. A missing
     /// value is treated as an initial push by the CI bridge.
@@ -49,6 +107,18 @@ pub struct WebhookTriggerPayload {
     pub old_commit_hash: Option<String>,
     /// Optional pipeline name (defaults to "default")
     pub pipeline_name: Option<String>,
+    /// Tag name for `tag` webhook deliveries.
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// Pull request details for `pull_request` webhook deliveries.
+    #[serde(default)]
+    pub pull_request: Option<WebhookPullRequestEvent>,
+    /// Explicit event discriminator ("push", "tag", "pull_request",
+    /// "workflow_dispatch"). Field presence alone identifies tag and pull
+    /// request deliveries; this exists for workflow_dispatch, which has no
+    /// dedicated field, and to reject unknown event names.
+    #[serde(default)]
+    pub event: Option<String>,
 }
 
 /// Webhook trigger response
@@ -69,7 +139,95 @@ impl WebhookTriggerPayload {
         {
             return Err("commit_hash: must be valid hex (40 or 64 chars)".to_string());
         }
+        if let Some(tag) = &self.tag {
+            if tag.is_empty() {
+                return Err("tag: must not be empty".to_string());
+            }
+            if tag.len() > 256 {
+                return Err("tag: must be 1-256 characters".to_string());
+            }
+        }
+        if let Some(pull_request) = &self.pull_request {
+            if let Some(head_sha) = &pull_request.head_sha {
+                if head_sha.len() > 256 || !head_sha.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err("pull_request.head_sha: must be valid hex".to_string());
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Resolve the event this delivery carries. An explicit `event`
+    /// discriminator that names an unknown event is rejected; a `tag` or
+    /// `pull_request` event without its dedicated field is malformed.
+    pub fn event_kind(&self) -> Result<WebhookEventKind, String> {
+        if let Some(event) = self.event.as_deref() {
+            match event {
+                "push" => {}
+                "tag" => {
+                    if self.tag.is_none() {
+                        return Err("event 'tag' requires a 'tag' field".to_string());
+                    }
+                }
+                "pull_request" => {
+                    if self.pull_request.is_none() {
+                        return Err(
+                            "event 'pull_request' requires a 'pull_request' field".to_string()
+                        );
+                    }
+                }
+                "workflow_dispatch" => return Ok(WebhookEventKind::Manual),
+                other => {
+                    return Err(format!("unknown webhook event '{other}'"));
+                }
+            }
+        }
+        if self.pull_request.is_some() {
+            return Ok(WebhookEventKind::PullRequest);
+        }
+        if self.tag.is_some() {
+            return Ok(WebhookEventKind::Tag);
+        }
+        Ok(WebhookEventKind::Push)
+    }
+
+    /// Git ref the run is attributed to for this event kind. Push and manual
+    /// dispatch runs are attributed to the branch; tag runs to the full tag
+    /// ref; pull request runs to the PR head ref when the provider sent a
+    /// number.
+    pub fn event_ref(&self, kind: WebhookEventKind) -> String {
+        match kind {
+            WebhookEventKind::Push | WebhookEventKind::Manual => self.branch.clone(),
+            WebhookEventKind::Tag => match &self.tag {
+                Some(tag) => format!("refs/tags/{tag}"),
+                None => self.branch.clone(),
+            },
+            WebhookEventKind::PullRequest => {
+                match self.pull_request.as_ref().and_then(|pr| pr.number) {
+                    Some(number) => format!("refs/pull/{number}/head"),
+                    None => self.branch.clone(),
+                }
+            }
+        }
+    }
+
+    /// Human-readable description of the event for log lines and responses.
+    pub fn event_description(&self, kind: WebhookEventKind) -> String {
+        match kind {
+            WebhookEventKind::Push => format!("branch '{}'", self.branch),
+            WebhookEventKind::Tag => {
+                format!("tag '{}'", self.tag.as_deref().unwrap_or("<unknown>"))
+            }
+            WebhookEventKind::PullRequest => {
+                match self.pull_request.as_ref().and_then(|pr| pr.number) {
+                    Some(number) => format!("pull request #{number}"),
+                    None => "pull request".to_string(),
+                }
+            }
+            WebhookEventKind::Manual => {
+                format!("workflow_dispatch on branch '{}'", self.branch)
+            }
+        }
     }
 }
 
@@ -252,6 +410,27 @@ async fn trigger_pipeline(
         )
             .into_response();
     }
+    // Resolve the event kind and the git ref the run is attributed to.
+    // Tag deliveries run against `refs/tags/<tag>`; push and manual
+    // dispatch run against the branch. This is the minimal correct
+    // change: the downstream CI trigger treats a ref push the same way
+    // branch pushes do, so the webhook becomes a tag ref in the sense
+    // that the ref becomes a tag ref.
+    let event_kind = match payload.event_kind() {
+        Ok(kind) => kind,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(WebhookTriggerResponse {
+                    success: false,
+                    message: format!("Invalid event: {e}"),
+                    pipeline_id: None,
+                }),
+            )
+                .into_response();
+        }
+    };
+    let event_ref = payload.event_ref(event_kind);
     tracing::info!(
         "Webhook trigger for pipeline {} from repo {}",
         pipeline_id,
@@ -319,7 +498,7 @@ async fn trigger_pipeline(
                 match client
                     .trigger(
                         repo_id,
-                        &payload.branch,
+                        &event_ref,
                         payload.old_commit_hash.as_deref(),
                         &payload.commit_hash,
                         None,
@@ -332,8 +511,8 @@ async fn trigger_pipeline(
                             Json(WebhookTriggerResponse {
                                 success: true,
                                 message: format!(
-                                    "Pipeline delegated to CI for branch '{}'{}",
-                                    payload.branch,
+                                    "Pipeline delegated to CI for ref '{}'{}",
+                                    event_ref,
                                     run_id
                                         .as_deref()
                                         .map_or_default(|id| format!(" (run {id})"))
@@ -408,7 +587,7 @@ async fn trigger_pipeline(
                 payload.commit_hash.clone(),
             );
             let run_id = run.id;
-            run.ref_name = Some(payload.branch.clone());
+            run.ref_name = Some(event_ref.clone());
             if let Err(error) = PipelineRunQueries::create(&pool, &run).await {
                 tracing::error!(%error, %pipeline_id, "failed to persist webhook pipeline run");
                 return (
@@ -509,8 +688,8 @@ async fn trigger_pipeline(
                                         Json(WebhookTriggerResponse {
                                             success: true,
                                             message: format!(
-                                                "Pipeline already queued for branch '{}'",
-                                                payload.branch
+                                                "Pipeline already queued for ref '{}'",
+                                                event_ref
                                             ),
                                             pipeline_id: Some(pipeline_id),
                                         }),
@@ -632,7 +811,7 @@ async fn trigger_pipeline(
                 StatusCode::OK,
                 Json(WebhookTriggerResponse {
                     success: true,
-                    message: format!("Pipeline triggered for branch '{}'", payload.branch),
+                    message: format!("Pipeline triggered for ref '{}'", event_ref),
                     pipeline_id: Some(pipeline_id),
                 }),
             )

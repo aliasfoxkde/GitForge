@@ -4,6 +4,7 @@
 //! Public types and functions are re-exported at the crate root level
 //! via `pub use` so existing import paths continue to work unchanged.
 
+mod cron_schedule;
 mod event;
 mod job;
 mod pipeline;
@@ -23,6 +24,7 @@ mod user;
 pub use shared::*;
 
 // Re-export domain query structs
+pub use cron_schedule::CronScheduleQueries;
 pub use event::EventQueries;
 pub use job::JobLogChunk;
 pub use job::JobQueries;

@@ -63,6 +63,17 @@ pub struct SubmitJobRequest {
     pub runs_on: Vec<String>,
 }
 
+/// Request to update a pipeline's name and/or config.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PatchPipelineRequest {
+    /// New pipeline name. Omitted to leave unchanged.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// New pipeline definition document. Omitted to leave unchanged.
+    #[serde(default)]
+    pub config: Option<String>,
+}
+
 /// Request to register a pipeline definition for a repository.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CreatePipelineRequest {
@@ -92,7 +103,12 @@ pub struct TriggerPipelineRunResponse {
 pub fn ci_routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
     Router::new()
         .route("/pipelines", get(list_pipelines).post(create_pipeline))
-        .route("/pipelines/{id}", get(get_pipeline).delete(delete_pipeline))
+        .route(
+            "/pipelines/{id}",
+            get(get_pipeline)
+                .patch(patch_pipeline)
+                .delete(delete_pipeline),
+        )
         .route("/pipelines/{id}/runs", post(trigger_pipeline_run))
         .route("/pipeline-runs", get(list_pipeline_runs))
         .route("/pipeline-runs/{id}", get(get_pipeline_run))
@@ -780,6 +796,133 @@ async fn rerun_pipeline_run(
                 Json(serde_json::json!({
                     "error": "ci_trigger_failed",
                     "message": error
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Update a pipeline's name and/or config.
+///
+/// Authorization mirrors delete: the caller must own the pipeline's
+/// repository. A config update is validated as a pipeline definition
+/// before it is stored; a name update is subject to the active unique
+/// index on (repo_id, name), so a rename collision surfaces as a
+/// database error.
+async fn patch_pipeline(
+    Extension(pool): Extension<Arc<Pool>>,
+    user: AuthenticatedUser,
+    Path(id): Path<String>,
+    Json(request): Json<PatchPipelineRequest>,
+) -> impl IntoResponse {
+    let claims = user.claims;
+    let Ok(uuid) = Uuid::parse_str(&id) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "invalid_id",
+                "message": "Invalid pipeline ID format"
+            })),
+        )
+            .into_response();
+    };
+
+    let pipeline = match PipelineQueries::get(&pool, PipelineId::from(uuid)).await {
+        Ok(Some(pipeline)) => pipeline,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({
+                    "error": "not_found",
+                    "message": "Pipeline not found"
+                })),
+            )
+                .into_response();
+        }
+        Err(error) => {
+            tracing::error!(%error, "failed to load pipeline for patch");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": "database_error",
+                    "message": "failed to load pipeline"
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    if let Err(status) = authorize_repo(&pool, &claims, pipeline.repo_id).await {
+        return status.into_response();
+    }
+
+    // Validate a config update as a pipeline definition before storing.
+    let config_value = match &request.config {
+        Some(config_str) => match gitforge_ci::PipelineDefinition::parse(config_str) {
+            Ok(definition) => match serde_json::to_value(&definition) {
+                Ok(value) => Some(value),
+                Err(error) => {
+                    tracing::error!(%error, "failed to serialize patched pipeline definition");
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({
+                            "error": "internal_error",
+                            "message": "failed to serialize pipeline definition"
+                        })),
+                    )
+                        .into_response();
+                }
+            },
+            Err(error) => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(serde_json::json!({
+                        "error": "invalid_pipeline",
+                        "message": format!("pipeline definition is not valid: {error}")
+                    })),
+                )
+                    .into_response();
+            }
+        },
+        None => None,
+    };
+
+    match PipelineQueries::update(
+        &pool,
+        pipeline.id,
+        request.name.as_deref(),
+        config_value.as_ref(),
+    )
+    .await
+    {
+        Ok(Some(updated)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "id": updated.id.to_string(),
+                "repo_id": updated.repo_id.to_string(),
+                "name": updated.name,
+                "trigger_type": updated.trigger_type,
+                "enabled": updated.active,
+                "created_at": updated.created_at.to_rfc3339()
+            })),
+        )
+            .into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": "not_found",
+                "message": "Pipeline not found"
+            })),
+        )
+            .into_response(),
+        Err(error) => {
+            tracing::error!(%error, "failed to patch pipeline");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": "database_error",
+                    "message": "failed to patch pipeline"
                 })),
             )
                 .into_response()

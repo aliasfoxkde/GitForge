@@ -2,8 +2,8 @@
 
 use crate::auth::ApiAuth;
 use crate::routes::{
-    artifact_routes, ci_routes, public_runner_routes, repo_routes, review_routes, runner_routes,
-    ssh_key_routes, user_routes, webhook_routes, RepoStorageRoot,
+    artifact_routes, ci_routes, cron_schedule_routes, public_runner_routes, repo_routes,
+    review_routes, runner_routes, ssh_key_routes, user_routes, webhook_routes, RepoStorageRoot,
 };
 use axum::{
     extract::{DefaultBodyLimit, Extension},
@@ -193,7 +193,8 @@ impl ApiServer {
             .merge(ssh_key_routes())
             .merge(artifact_routes())
             .merge(webhook_routes())
-            .merge(review_routes());
+            .merge(review_routes())
+            .merge(cron_schedule_routes());
         let protected_routes = protected_routes
             // Authenticate once at the protected-route boundary. Individual
             // handlers may still apply resource authorization, but token

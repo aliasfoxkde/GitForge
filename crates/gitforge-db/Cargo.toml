@@ -11,6 +11,7 @@ gitforge-metrics = { path = "../gitforge-metrics" }
 gitforge-review = { path = "../gitforge-review" }
 uuid = { workspace = true }
 chrono = { workspace = true }
+cron = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }

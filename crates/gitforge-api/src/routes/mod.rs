@@ -3,6 +3,7 @@
 pub mod artifacts;
 pub mod auth;
 pub mod ci;
+pub mod cron_schedules;
 pub mod repo;
 pub mod review;
 pub mod runner_pause;
@@ -14,6 +15,7 @@ pub mod webhook;
 pub use artifacts::*;
 pub use auth::*;
 pub use ci::*;
+pub use cron_schedules::*;
 pub use repo::*;
 pub use review::*;
 pub use runner_pause::*;

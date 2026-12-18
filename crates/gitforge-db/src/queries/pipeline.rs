@@ -261,6 +261,33 @@ impl PipelineQueries {
         Ok(result.rows_affected() == 1)
     }
 
+    /// Update a pipeline's name and/or config.
+    ///
+    /// `None` fields are left unchanged (COALESCE). The active unique
+    /// index on (repo_id, name) means a rename can collide; the caller
+    /// surfaces the constraint error.
+    pub async fn update(
+        pool: &Pool,
+        id: PipelineId,
+        name: Option<&str>,
+        config: Option<&serde_json::Value>,
+    ) -> Result<Option<crate::models::Pipeline>> {
+        let config_json = config
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| Error::database(format!("failed to serialize pipeline config: {e}")))?;
+        sqlx::query(
+            "UPDATE pipelines SET name = COALESCE(?, name), config = COALESCE(?, config) WHERE id = ?",
+        )
+        .bind(name)
+        .bind(config_json)
+        .bind(id.to_string())
+        .execute(pool.pool())
+        .await
+        .map_err(|e| Error::database(format!("failed to update pipeline: {e}")))?;
+        Self::get(pool, id).await
+    }
+
     /// Get a pipeline by ID
     pub async fn get(pool: &Pool, id: PipelineId) -> Result<Option<crate::models::Pipeline>> {
         let row = sqlx::query("SELECT * FROM pipelines WHERE id = ?")

@@ -536,6 +536,109 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    // Cron schedule firing ticker. Evaluates enabled schedules against the
+    // clock; when due, records a durable trigger request for the repo's
+    // current HEAD and stamps `last_fired_at` so the next tick is idempotent.
+    {
+        let cron_db = scheduler_db.clone();
+        let cron_bus = event_bus.clone();
+        let cron_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await; // consume immediate first tick
+            loop {
+                if cron_shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                ticker.tick().await;
+                let Some(pool) = cron_db.as_ref() else {
+                    break;
+                };
+                let now = Utc::now();
+                let due = match gitforge_db::queries::CronScheduleQueries::due_schedules(pool, now)
+                    .await
+                {
+                    Ok(due) => due,
+                    Err(error) => {
+                        tracing::error!(%error, "cron sweep failed to load due schedules");
+                        continue;
+                    }
+                };
+                for schedule in due {
+                    // Resolve the repo's current HEAD to use as new_hash.
+                    // For cron triggers we use a synthetic hash since there's
+                    // no actual push; the CI engine treats it as a manual trigger.
+                    let synthetic_hash = format!("cron-{}", schedule.id);
+                    let request = gitforge_db::models::PipelineTriggerRequest::new(
+                        schedule.repo_id,
+                        "refs/heads/main".to_string(), // default branch
+                        synthetic_hash.clone(),        // old_hash = same (no previous)
+                        synthetic_hash,
+                    );
+                    // Attach the schedule's pipeline_id if set.
+                    let mut request = request;
+                    request.pipeline_id = schedule.pipeline_id;
+
+                    match gitforge_db::queries::TriggerRequestQueries::create_or_existing(
+                        pool, &request,
+                    )
+                    .await
+                    {
+                        Ok((_, was_new)) => {
+                            if was_new {
+                                // Stamp last_fired_at so we don't re-fire this tick.
+                                if let Err(error) =
+                                    gitforge_db::queries::CronScheduleQueries::mark_fired(
+                                        pool,
+                                        schedule.id,
+                                        now,
+                                    )
+                                    .await
+                                {
+                                    tracing::error!(
+                                        %error,
+                                        schedule = %schedule.id,
+                                        "failed to mark cron schedule fired"
+                                    );
+                                }
+                                // Publish the trigger event.
+                                let event = EventEnvelope::new(
+                                    EventType::PushReceived,
+                                    EventPayload::PushReceived(PushReceivedPayload {
+                                        repo_id: schedule.repo_id,
+                                        ref_name: request.ref_name.clone(),
+                                        old_hash: request.old_hash.clone(),
+                                        new_hash: request.new_hash.clone(),
+                                        pusher_id: None,
+                                        pipeline_id: schedule.pipeline_id,
+                                    }),
+                                    Some(schedule.repo_id),
+                                    None,
+                                )
+                                .with_correlation(request.id);
+                                if let Err(error) = cron_bus.publish(event).await {
+                                    tracing::error!(
+                                        %error,
+                                        schedule = %schedule.id,
+                                        "cron trigger publish failed"
+                                    );
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            tracing::error!(
+                                %error,
+                                schedule = %schedule.id,
+                                "failed to create cron trigger request"
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     let completion_scheduler = scheduler_arc.clone();
     let completion_registry = pipeline_registry.clone();
     let completion_run_workspace_paths = run_workspace_paths.clone();

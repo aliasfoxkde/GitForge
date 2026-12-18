@@ -1266,6 +1266,38 @@ impl Pool {
         .await
         .map_err(|e| Error::database(format!("failed to create idx_ref_versions_pack_id: {e}")))?;
 
+        // Durable cron schedules: time-based pipeline triggers managed via
+        // the /api/cron-schedules surface. The CI service's firing ticker
+        // consumes due rows; `last_fired_at` makes the tick idempotent.
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS cron_schedules (
+                id TEXT PRIMARY KEY,
+                repo_id TEXT NOT NULL,
+                pipeline_id TEXT,
+                expression TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_fired_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (repo_id) REFERENCES repositories(id),
+                FOREIGN KEY (pipeline_id) REFERENCES pipelines(id)
+            )
+            "#,
+        )
+        .execute(&self.write_pool)
+        .await
+        .map_err(|e| Error::database(format!("failed to create cron_schedules table: {e}")))?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_cron_schedules_enabled ON cron_schedules(enabled)",
+        )
+        .execute(&self.write_pool)
+        .await
+        .map_err(|e| {
+            Error::database(format!("failed to create idx_cron_schedules_enabled: {e}"))
+        })?;
+
         tracing::info!("database migrations completed successfully");
         Ok(())
     }

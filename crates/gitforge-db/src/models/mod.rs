@@ -1,6 +1,7 @@
 //! Database models (simplified for MVP)
 
 pub mod artifact;
+pub mod cron_schedule;
 pub mod event;
 pub mod job;
 pub mod pipeline;
@@ -11,6 +12,7 @@ pub mod trigger_request;
 pub mod user;
 
 pub use artifact::*;
+pub use cron_schedule::*;
 pub use event::*;
 pub use job::*;
 pub use pipeline::*;
