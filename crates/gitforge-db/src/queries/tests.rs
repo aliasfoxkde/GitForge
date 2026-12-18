@@ -3774,4 +3774,132 @@ mod tests {
                 .is_none()
         );
     }
+
+    #[tokio::test]
+    async fn test_pipeline_update_round_trip() {
+        let pool = Pool::memory().await.unwrap();
+        pool.migrate().await.unwrap();
+        let owner = crate::models::User::new(
+            "upd-owner".to_string(),
+            "upd-owner@example.com".to_string(),
+            "hash".to_string(),
+        );
+        crate::queries::UserQueries::create(&pool, &owner)
+            .await
+            .unwrap();
+        let repo = crate::models::Repository::new(
+            "upd-repo".to_string(),
+            owner.id,
+            "/git/upd-repo".to_string(),
+        );
+        RepoQueries::create(&pool, &repo).await.unwrap();
+        let pipeline = crate::models::Pipeline {
+            id: PipelineId::new(),
+            repo_id: repo.id,
+            name: "ci".to_string(),
+            trigger_type: "push".to_string(),
+            config: serde_json::json!({"jobs": []}),
+            created_at: Utc::now(),
+            active: true,
+        };
+        PipelineQueries::create(&pool, &pipeline).await.unwrap();
+
+        // Updating name and config round-trips through the store.
+        let new_config = serde_json::json!({"jobs": [{"name": "build"}]});
+        let updated =
+            PipelineQueries::update(&pool, pipeline.id, Some("renamed"), Some(&new_config))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(updated.name, "renamed");
+        assert_eq!(updated.config, new_config);
+
+        // `None` leaves each field unchanged.
+        let updated = PipelineQueries::update(&pool, pipeline.id, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.name, "renamed");
+        assert_eq!(updated.config, new_config);
+
+        // A missing id yields None, not an error.
+        let missing = PipelineQueries::update(&pool, PipelineId::new(), Some("x"), None)
+            .await
+            .unwrap();
+        assert!(missing.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_cron_schedule_crud_round_trip() {
+        let pool = Pool::memory().await.unwrap();
+        pool.migrate().await.unwrap();
+        let owner = crate::models::User::new(
+            "cron-owner".to_string(),
+            "cron-owner@example.com".to_string(),
+            "hash".to_string(),
+        );
+        crate::queries::UserQueries::create(&pool, &owner)
+            .await
+            .unwrap();
+        let repo = crate::models::Repository::new(
+            "cron-repo".to_string(),
+            owner.id,
+            "/git/cron-repo".to_string(),
+        );
+        RepoQueries::create(&pool, &repo).await.unwrap();
+
+        let schedule = crate::models::CronSchedule::new(repo.id, "0 0 * * * *".to_string(), None);
+        CronScheduleQueries::create(&pool, &schedule).await.unwrap();
+
+        let got = CronScheduleQueries::get(&pool, schedule.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.expression, "0 0 * * * *");
+        assert!(got.enabled);
+        assert!(got.pipeline_id.is_none());
+        assert!(got.last_fired_at.is_none());
+
+        let listed = CronScheduleQueries::list_by_repo(&pool, repo.id)
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+
+        // Update: new expression, disabled, pipeline cleared.
+        let updated = CronScheduleQueries::update(
+            &pool,
+            schedule.id,
+            Some("30 4 * * * *"),
+            Some(false),
+            Some(None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(updated.expression, "30 4 * * * *");
+        assert!(!updated.enabled);
+        assert!(updated.pipeline_id.is_none());
+
+        // A disabled schedule is never due.
+        let due = CronScheduleQueries::due_schedules(&pool, Utc::now())
+            .await
+            .unwrap();
+        assert!(due.is_empty());
+
+        // mark_fired stamps the row; delete removes it exactly once.
+        CronScheduleQueries::mark_fired(&pool, schedule.id, Utc::now())
+            .await
+            .unwrap();
+        let fired = CronScheduleQueries::get(&pool, schedule.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(fired.last_fired_at.is_some());
+        assert!(CronScheduleQueries::delete(&pool, schedule.id)
+            .await
+            .unwrap());
+        assert!(!CronScheduleQueries::delete(&pool, schedule.id)
+            .await
+            .unwrap());
+    }
 }

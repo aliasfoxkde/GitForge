@@ -16,8 +16,8 @@ pub struct CronSchedule {
     /// Explicit pipeline row to run; `None` lets the committed definition
     /// (or the repository default) govern, matching push triggers.
     pub pipeline_id: Option<PipelineId>,
-    /// Standard 5-field cron expression (minute hour day-of-month month
-    /// day-of-week), validated at creation time.
+    /// Standard cron expression (6 fields: second minute hour day-of-month
+    /// month day-of-week, or 7 with year), validated at creation time.
     pub expression: String,
     pub enabled: bool,
     pub last_fired_at: Option<DateTime<Utc>>,

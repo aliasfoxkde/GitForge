@@ -69,7 +69,7 @@ pub fn cron_schedule_routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
         .route(
             "/cron-schedules/{id}",
             get(get_cron_schedule)
-                .patch(update_cron_schedule)
+                .put(update_cron_schedule)
                 .delete(delete_cron_schedule),
         )
 }
@@ -108,7 +108,8 @@ fn schedule_to_response(schedule: &CronSchedule) -> CronScheduleResponse {
     }
 }
 
-/// Validate a cron expression (5-field standard format).
+/// Validate a cron expression (6-field standard format: second minute
+/// hour day-of-month month day-of-week, or 7 fields with year).
 fn validate_cron_expression(expr: &str) -> Result<(), String> {
     if expr.is_empty() {
         return Err("Cron expression cannot be empty".to_string());
@@ -521,5 +522,27 @@ async fn delete_cron_schedule(
             )
                 .into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_cron_expression_rejects_garbage() {
+        assert!(validate_cron_expression("asdf").is_err());
+        assert!(validate_cron_expression("not a cron").is_err());
+        assert!(validate_cron_expression("").is_err());
+        assert!(validate_cron_expression("0 0 * * *").is_err());
+    }
+
+    #[test]
+    fn validate_cron_expression_accepts_valid() {
+        // cron 0.15 requires 6 fields (sec min hour dom mon dow) or 7
+        // (with year).
+        assert!(validate_cron_expression("0 0 * * * *").is_ok());
+        assert!(validate_cron_expression("30 4 * * * 1").is_ok());
+        assert!(validate_cron_expression("0 0 12 * * * 2026").is_ok());
     }
 }
