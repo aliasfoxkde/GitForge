@@ -22,6 +22,7 @@ use gitforge_db::Pool;
 use gitforge_events::{EventBus, InMemoryEventBus};
 use gitforge_process::{create_shutdown_flag, spawn_shutdown_handler, wait_for_shutdown};
 use ref_policy::{parse_receive_updates, ReceiveUpdate, RefPolicyDecision};
+use socket2::{Domain, Protocol, Socket, Type};
 use ssh_server::{run_ssh_server, SshServerConfig};
 #[allow(unused_imports)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -201,8 +202,21 @@ async fn main() -> anyhow::Result<()> {
     let http_addr = format!("0.0.0.0:{http_port}");
     tracing::info!("starting Git HTTP server on {}", http_addr);
 
-    let http_listener = tokio::net::TcpListener::bind(&http_addr).await?;
-    tracing::info!("Git HTTP server listening on {}", http_addr);
+    // Create socket with SO_REUSEPORT for even connection distribution
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_reuse_port(true)?;
+    socket.set_reuse_address(true)?;
+    socket.bind(&socket2::SockAddr::from(
+        http_addr.parse::<std::net::SocketAddr>()?,
+    ))?;
+    socket.listen(1024)?;
+    // socket2 0.6 returns a blocking socket; set nonblocking before handing to tokio
+    socket.set_nonblocking(true)?;
+    let http_listener = tokio::net::TcpListener::from_std(socket.into())?;
+    tracing::info!(
+        "Git HTTP server listening on {} with SO_REUSEPORT",
+        http_addr
+    );
 
     // Spawn HTTP server
     let http_handle = tokio::spawn(async move {

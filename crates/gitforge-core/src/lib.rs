@@ -4,6 +4,7 @@
 
 pub mod git_protocol;
 pub mod hooks;
+pub mod pack_cache;
 pub mod repo;
 pub mod storage;
 
