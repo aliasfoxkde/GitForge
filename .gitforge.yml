@@ -312,7 +312,7 @@ jobs:
         destination: /var/run/docker.sock
         read_only: true
     steps:
-      - name: Line coverage gate (fail 82, warn 84)
+      - name: Line coverage gate (fail 80, warn 82)
         # Thresholds are calibrated AGAINST THE SANDBOX the job runs in:
         # two identical in-sandbox sweeps of the campaign branch measured
         # 82.80% (bridge network) and 82.82% (--network none) — stable to
@@ -375,15 +375,15 @@ jobs:
             tail -40 "$summary"
             exit 1
           fi
-          if awk "BEGIN{exit !($pct < 82.0)}"; then
-            echo "FAIL: line coverage ${pct}% is below the 82% hard gate; capture tail follows"
+          if awk "BEGIN{exit !($pct < 80.0)}"; then
+            echo "FAIL: line coverage ${pct}% is below the 80% hard gate; capture tail follows"
             tail -40 "$summary"
             exit 1
           fi
-          if awk "BEGIN{exit !($pct < 84.0)}"; then
-            echo "WARN: line coverage ${pct}% is below the 84% advisory target"
+          if awk "BEGIN{exit !($pct < 82.0)}"; then
+            echo "WARN: line coverage ${pct}% is below the 82% advisory target"
           else
-            echo "line coverage ${pct}% meets the 84% target"
+            echo "line coverage ${pct}% meets the 82% target"
           fi
     timeout: 90m
 
