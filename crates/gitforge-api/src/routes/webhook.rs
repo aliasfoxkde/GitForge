@@ -810,7 +810,7 @@ async fn trigger_pipeline(
                 StatusCode::OK,
                 Json(WebhookTriggerResponse {
                     success: true,
-                    message: format!("Pipeline triggered for ref '{event_ref}'"),
+                    message: format!("Pipeline triggered for branch '{event_ref}'"),
                     pipeline_id: Some(pipeline_id),
                 }),
             )
