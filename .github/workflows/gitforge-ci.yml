@@ -173,7 +173,7 @@ jobs:
               --write-out '%{http_code}' --max-time 30 \
               -H "Authorization: Bearer $GITFORGE_API_TOKEN" \
               -H "Accept: application/json" \
-              "$GITFORGE_API_URL/api/pipeline-runs?repo_id=$GITFORGE_REPO_ID&order=desc&limit=10" || true)
+              "$GITFORGE_API_URL/api/pipeline-runs?repo_id=$GITFORGE_REPO_ID&order=desc&limit=50" || true)
             case "$HTTP_CODE" in
               200) ;;
               401|403)
@@ -228,6 +228,27 @@ jobs:
                 fi
                 echo "GitForge API has no run $RUN_ID (HTTP 404); re-resolving by commit $COMMIT"
                 RUN_ID=""
+                resolve_run_id
+                if [ -n "$RUN_ID" ]; then
+                  # The listing and the by-id endpoint read the same store, so a
+                  # run the listing reports with a terminal status is finished
+                  # even when the by-id endpoint still answers 404.
+                  LISTED_STATUS=$(jq -r --arg id "$RUN_ID" \
+                    '[.[]? | select(.id == $id)][0].status // empty' \
+                    /tmp/gitforge-runs.json 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)
+                  case "$LISTED_STATUS" in
+                    completed|succeeded|success|passed)
+                      echo "GitForge run $RUN_ID is $LISTED_STATUS in the runs listing (by-id endpoint says 404); treating as terminal"
+                      echo "terminal_status=$LISTED_STATUS" >> "$GITHUB_OUTPUT"
+                      exit 0
+                      ;;
+                    failed|failure|cancelled|canceled|timed_out|timeout|error)
+                      echo "GitForge run $RUN_ID is $LISTED_STATUS in the runs listing (by-id endpoint says 404)" >&2
+                      echo "terminal_status=$LISTED_STATUS" >> "$GITHUB_OUTPUT"
+                      exit 1
+                      ;;
+                  esac
+                fi
                 sleep "$GITFORGE_POLL_INTERVAL_SECONDS"
                 continue
                 ;;
