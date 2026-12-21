@@ -68,6 +68,24 @@ impl QueuedJob {
     }
 }
 
+/// Compare two queued jobs by how long they have waited.
+///
+/// A job past the age horizon outranks one that has not: the anti-starvation
+/// guarantee for a heavy or background lane behind a continuous fast-lane
+/// backlog (#338). Two aged jobs are equal here — FIFO decides between them
+/// — and two fresh jobs are equal too.
+fn aging_cmp(left: &QueuedJob, right: &QueuedJob) -> Ordering {
+    let now = chrono::Utc::now().timestamp_millis();
+    let left_aged = now - left.queued_at >= LANE_AGING_MILLIS;
+    let right_aged = now - right.queued_at >= LANE_AGING_MILLIS;
+    match (left_aged, right_aged) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => Ordering::Equal,
+    }
+}
+
 /// FIFO ordering for same-priority jobs (older first)
 impl PartialOrd for QueuedJob {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
@@ -175,36 +193,24 @@ impl JobQueue {
 
     /// The fair-dispatch ordering shared by `peek_fair` and `fair_order`:
     /// priority first, then the repository with fewer running jobs, then
-    /// FIFO, then insertion order. A job that has waited longer than
-    /// `LANE_AGING_MILLIS` outranks everything except priority — the
-    /// anti-starvation guarantee for heavy/background lanes behind a
-    /// continuous fast-lane backlog (#338).
+    /// aging, then FIFO, then insertion order.
+    ///
+    /// Repository load outranks aging on purpose. The aging override existed
+    /// for one lane's anti-starvation (#338): a heavy/background job must
+    /// not sit behind a continuous fast-lane backlog. But when aging ranked
+    /// ABOVE repository load, an aged backlog from one repository starved
+    /// every other repository indefinitely — the aged rows kept winning the
+    /// head of the queue, and each of them held the runner's exclusive
+    /// resource class while it ran, so the other repository's job could not
+    /// be admitted even when its repository ran nothing at all. The aging
+    /// guarantee is preserved where it was aimed: within one repository
+    /// (equal load) an aged job still outranks a fresh one.
     fn fair_cmp(
         &self,
         left: &QueuedJob,
         right: &QueuedJob,
         load_by_repo: &HashMap<RepoId, usize>,
     ) -> Ordering {
-        // Aging override: both candidates beyond the age horizon fall back
-        // to strict FIFO among themselves (older first), so an aged backlog
-        // drains oldest-first rather than by lane.
-        let now = chrono::Utc::now().timestamp_millis();
-        let left_aged = now - left.queued_at >= LANE_AGING_MILLIS;
-        let right_aged = now - right.queued_at >= LANE_AGING_MILLIS;
-        if left_aged || right_aged {
-            if left_aged && right_aged {
-                return right.queued_at.cmp(&left.queued_at).then_with(|| {
-                    self.insertion_order
-                        .get(&right.job_id)
-                        .cmp(&self.insertion_order.get(&left.job_id))
-                });
-            }
-            return if left_aged {
-                Ordering::Greater
-            } else {
-                Ordering::Less
-            };
-        }
         left.priority
             .cmp(&right.priority)
             .then_with(|| {
@@ -212,6 +218,7 @@ impl JobQueue {
                 let right_load = load_by_repo.get(&right.repo_id).copied().unwrap_or(0);
                 right_load.cmp(&left_load)
             })
+            .then_with(|| aging_cmp(left, right))
             .then_with(|| right.queued_at.cmp(&left.queued_at))
             .then_with(|| {
                 self.insertion_order
@@ -449,6 +456,67 @@ mod tests {
         // instead of looping.
         skip.insert(next.job_id);
         assert!(queue.peek_fair(&skip, &load).is_none());
+    }
+
+    /// An aged backlog in one repository must not starve another repository
+    /// that runs nothing (#cross-repo starvation).
+    ///
+    /// The shape that starved a pipeline for eight hours: one repository had
+    /// dozens of aged rows queued, each holding the runner's exclusive
+    /// resource class while it ran, while the other repository's job waited.
+    /// The aged rows ranked ahead purely because they were older, so the
+    /// other repository never reached the head of the queue. Repository load
+    /// is the fairness signal that breaks that tie: the repository running
+    /// fewer jobs goes first, whatever the ages are.
+    #[test]
+    fn test_fair_peek_prefers_the_less_busy_repository_over_an_aged_backlog() {
+        let mut queue = JobQueue::new();
+        let backlog_repo = RepoId::new();
+        let waiting_repo = RepoId::new();
+
+        // An aged job from the repository that is already running work.
+        let mut aged = QueuedJob::new(JobId::new(), PipelineRunId::new(), backlog_repo);
+        aged.queued_at -= LANE_AGING_MILLIS + 60_000;
+        queue.enqueue(aged.clone());
+
+        // A fresh job from the repository that runs nothing.
+        let waiting = QueuedJob::new(JobId::new(), PipelineRunId::new(), waiting_repo);
+        queue.enqueue(waiting.clone());
+
+        let load = loads(&[(backlog_repo, 1), (waiting_repo, 0)]);
+
+        assert_eq!(
+            queue
+                .peek_fair(&HashSet::new(), &load)
+                .map(|job| job.job_id),
+            Some(waiting.job_id),
+            "the repository running fewer jobs must reach the head of the queue"
+        );
+    }
+
+    /// Aging still decides between two jobs of the SAME repository — the
+    /// lane anti-starvation guarantee (#338) is unchanged.
+    #[test]
+    fn test_fair_peek_ages_within_one_repository() {
+        let mut queue = JobQueue::new();
+        let repo_id = RepoId::new();
+
+        let mut aged = QueuedJob::new(JobId::new(), PipelineRunId::new(), repo_id);
+        aged.queued_at -= LANE_AGING_MILLIS + 60_000;
+        let fresh = QueuedJob::new(JobId::new(), PipelineRunId::new(), repo_id);
+
+        queue.enqueue(fresh.clone());
+        queue.enqueue(aged.clone());
+
+        let load = loads(&[(repo_id, 0)]);
+
+        assert_eq!(
+            queue
+                .peek_fair(&HashSet::new(), &load)
+                .map(|job| job.job_id),
+            Some(aged.job_id),
+            "within one repository an aged job outranks a fresh one"
+        );
     }
 
     /// Build a running-load map from `(repo, running jobs)` pairs.
