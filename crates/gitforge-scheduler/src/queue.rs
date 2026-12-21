@@ -177,23 +177,37 @@ impl JobQueue {
     /// pipeline legitimately shows several queued DAG rows at once, so a
     /// queue-depth metric lets one repo's visible backlog starve every other
     /// repository indefinitely, while a burst actually monopolizes a runner
-    /// through the jobs it keeps running. FIFO (then insertion order) breaks
-    /// the remaining ties. Jobs in `skip` are excluded so the caller can walk
-    /// past a head job its runner roster cannot currently admit.
+    /// through the jobs it keeps running.
+    ///
+    /// When the running load ties, the repository the runner served least
+    /// recently goes first (`last_served_by_repo`, in milliseconds since the
+    /// epoch; a repository absent from the map was never served). That is the
+    /// round-robin between repositories: without it, the moment the runner
+    /// went idle the queue fell through to FIFO, and a repository with an
+    /// aged backlog took the exclusive resource again before the repository
+    /// that had not been served at all could take it — the starvation the
+    /// load key alone does not close, because both repositories were running
+    /// zero jobs at that instant.
+    ///
+    /// FIFO (then insertion order) breaks the remaining ties. Jobs in `skip`
+    /// are excluded so the caller can walk past a head job its runner roster
+    /// cannot currently admit.
     pub fn peek_fair(
         &self,
         skip: &HashSet<JobId>,
         load_by_repo: &HashMap<RepoId, usize>,
+        last_served_by_repo: &HashMap<RepoId, i64>,
     ) -> Option<&QueuedJob> {
         self.by_id
             .values()
             .filter(|job| !skip.contains(&job.job_id))
-            .max_by(|left, right| self.fair_cmp(left, right, load_by_repo))
+            .max_by(|left, right| self.fair_cmp(left, right, load_by_repo, last_served_by_repo))
     }
 
     /// The fair-dispatch ordering shared by `peek_fair` and `fair_order`:
-    /// priority first, then the repository with fewer running jobs, then
-    /// aging, then FIFO, then insertion order.
+    /// priority first, then the repository with fewer running jobs, then the
+    /// repository served least recently, then aging, then FIFO, then
+    /// insertion order.
     ///
     /// Repository load outranks aging on purpose. The aging override existed
     /// for one lane's anti-starvation (#338): a heavy/background job must
@@ -204,12 +218,18 @@ impl JobQueue {
     /// resource class while it ran, so the other repository's job could not
     /// be admitted even when its repository ran nothing at all. The aging
     /// guarantee is preserved where it was aimed: within one repository
-    /// (equal load) an aged job still outranks a fresh one.
+    /// (equal load, equal service) an aged job still outranks a fresh one.
+    ///
+    /// The service key closes the remaining hole: with equal running load,
+    /// FIFO handed the freed resource to whichever repository happened to
+    /// hold the older backlog, so a continuous chain kept the runner to
+    /// itself. The repository served least recently goes first instead.
     fn fair_cmp(
         &self,
         left: &QueuedJob,
         right: &QueuedJob,
         load_by_repo: &HashMap<RepoId, usize>,
+        last_served_by_repo: &HashMap<RepoId, i64>,
     ) -> Ordering {
         left.priority
             .cmp(&right.priority)
@@ -217,6 +237,14 @@ impl JobQueue {
                 let left_load = load_by_repo.get(&left.repo_id).copied().unwrap_or(0);
                 let right_load = load_by_repo.get(&right.repo_id).copied().unwrap_or(0);
                 right_load.cmp(&left_load)
+            })
+            .then_with(|| {
+                let left_served = last_served_by_repo.get(&left.repo_id).copied().unwrap_or(0);
+                let right_served = last_served_by_repo
+                    .get(&right.repo_id)
+                    .copied()
+                    .unwrap_or(0);
+                right_served.cmp(&left_served)
             })
             .then_with(|| aging_cmp(left, right))
             .then_with(|| right.queued_at.cmp(&left.queued_at))
@@ -233,9 +261,16 @@ impl JobQueue {
     /// `/queue/status` can answer "what is queued, since when, why next"
     /// with the queue's own ordering instead of a parallel approximation
     /// that could disagree with what actually dispatches (R6.4).
-    pub fn fair_order(&self, load_by_repo: &HashMap<RepoId, usize>) -> Vec<QueuedJob> {
+    pub fn fair_order(
+        &self,
+        load_by_repo: &HashMap<RepoId, usize>,
+        last_served_by_repo: &HashMap<RepoId, i64>,
+    ) -> Vec<QueuedJob> {
         let mut jobs: Vec<QueuedJob> = self.by_id.values().cloned().collect();
-        jobs.sort_by(|left, right| self.fair_cmp(left, right, load_by_repo).reverse());
+        jobs.sort_by(|left, right| {
+            self.fair_cmp(left, right, load_by_repo, last_served_by_repo)
+                .reverse()
+        });
         jobs
     }
 
@@ -395,7 +430,7 @@ mod tests {
 
         assert_eq!(
             queue
-                .peek_fair(&HashSet::new(), &load)
+                .peek_fair(&HashSet::new(), &load, &HashMap::new())
                 .map(|job| job.job_id),
             Some(waiting_job.job_id)
         );
@@ -428,7 +463,7 @@ mod tests {
 
         assert_eq!(
             queue
-                .peek_fair(&HashSet::new(), &load)
+                .peek_fair(&HashSet::new(), &load, &HashMap::new())
                 .map(|job| job.job_id),
             Some(older_job.job_id)
         );
@@ -449,13 +484,15 @@ mod tests {
         let load = loads(&[(repo_id, 0)]);
 
         assert_eq!(
-            queue.peek_fair(&skip, &load).map(|job| job.job_id),
+            queue
+                .peek_fair(&skip, &load, &HashMap::new())
+                .map(|job| job.job_id),
             Some(next.job_id)
         );
         // Every job excluded means no candidate at all — the caller stops
         // instead of looping.
         skip.insert(next.job_id);
-        assert!(queue.peek_fair(&skip, &load).is_none());
+        assert!(queue.peek_fair(&skip, &load, &HashMap::new()).is_none());
     }
 
     /// An aged backlog in one repository must not starve another repository
@@ -487,7 +524,7 @@ mod tests {
 
         assert_eq!(
             queue
-                .peek_fair(&HashSet::new(), &load)
+                .peek_fair(&HashSet::new(), &load, &HashMap::new())
                 .map(|job| job.job_id),
             Some(waiting.job_id),
             "the repository running fewer jobs must reach the head of the queue"
@@ -512,7 +549,7 @@ mod tests {
 
         assert_eq!(
             queue
-                .peek_fair(&HashSet::new(), &load)
+                .peek_fair(&HashSet::new(), &load, &HashMap::new())
                 .map(|job| job.job_id),
             Some(aged.job_id),
             "within one repository an aged job outranks a fresh one"
@@ -522,6 +559,110 @@ mod tests {
     /// Build a running-load map from `(repo, running jobs)` pairs.
     fn loads(pairs: &[(RepoId, usize)]) -> HashMap<RepoId, usize> {
         pairs.iter().copied().collect()
+    }
+
+    /// Build a last-served map from `(repo, served-at milliseconds)` pairs.
+    fn served(pairs: &[(RepoId, i64)]) -> HashMap<RepoId, i64> {
+        pairs.iter().copied().collect()
+    }
+
+    /// A repository the runner has not served yet goes first when the
+    /// running load ties.
+    ///
+    /// The shape this closes: the runner went idle, so both repositories
+    /// were running zero jobs, and the queue fell through to FIFO — which
+    /// handed the freed exclusive resource to the repository holding the
+    /// older backlog. That repository kept the runner to itself, job after
+    /// job, while the other repository waited through every gap. The
+    /// repository served least recently goes first instead, so the backlog
+    /// and the newcomer alternate.
+    #[test]
+    fn test_fair_peek_prefers_the_repository_served_least_recently() {
+        let mut queue = JobQueue::new();
+        let served_repo = RepoId::new();
+        let waiting_repo = RepoId::new();
+
+        // The served repository holds the OLDER job, so FIFO alone would
+        // keep handing the runner to it.
+        let mut older = QueuedJob::new(JobId::new(), PipelineRunId::new(), served_repo);
+        older.queued_at -= 10_000;
+        let newer = QueuedJob::new(JobId::new(), PipelineRunId::new(), waiting_repo);
+        queue.enqueue(older.clone());
+        queue.enqueue(newer.clone());
+
+        // Equal running load; the served repository was served recently.
+        let load = loads(&[(served_repo, 0), (waiting_repo, 0)]);
+        let last_served = served(&[(served_repo, 5_000)]);
+
+        assert_eq!(
+            queue
+                .peek_fair(&HashSet::new(), &load, &last_served)
+                .map(|job| job.job_id),
+            Some(newer.job_id),
+            "the repository served least recently reaches the head of the queue"
+        );
+    }
+
+    /// The service key is a BETWEEN-repositories signal: within one
+    /// repository it is identical for every job, so aging still decides.
+    #[test]
+    fn test_fair_peek_ages_within_one_repository_under_the_service_key() {
+        let mut queue = JobQueue::new();
+        let repo_id = RepoId::new();
+
+        let mut aged = QueuedJob::new(JobId::new(), PipelineRunId::new(), repo_id);
+        aged.queued_at -= LANE_AGING_MILLIS + 60_000;
+        let fresh = QueuedJob::new(JobId::new(), PipelineRunId::new(), repo_id);
+        queue.enqueue(fresh.clone());
+        queue.enqueue(aged.clone());
+
+        let load = loads(&[(repo_id, 0)]);
+        let last_served = served(&[(repo_id, 5_000)]);
+
+        assert_eq!(
+            queue
+                .peek_fair(&HashSet::new(), &load, &last_served)
+                .map(|job| job.job_id),
+            Some(aged.job_id),
+            "within one repository an aged job still outranks a fresh one"
+        );
+    }
+
+    /// A repository that was served recently loses the tie to one that was
+    /// served longer ago — the round-robin has to move on, not keep the
+    /// first repository's head of the queue forever.
+    #[test]
+    fn test_fair_peek_rotates_between_repositories() {
+        let mut queue = JobQueue::new();
+        let first_repo = RepoId::new();
+        let second_repo = RepoId::new();
+
+        let first = QueuedJob::new(JobId::new(), PipelineRunId::new(), first_repo);
+        let second = QueuedJob::new(JobId::new(), PipelineRunId::new(), second_repo);
+        queue.enqueue(first.clone());
+        queue.enqueue(second.clone());
+
+        let load = loads(&[(first_repo, 0), (second_repo, 0)]);
+
+        // The first repository was served a while ago, the second one just
+        // now: the first one goes next.
+        let last_served = served(&[(first_repo, 1_000), (second_repo, 9_000)]);
+        assert_eq!(
+            queue
+                .peek_fair(&HashSet::new(), &load, &last_served)
+                .map(|job| job.job_id),
+            Some(first.job_id)
+        );
+
+        // Once the first one has been served, the second repository's turn
+        // comes.
+        let last_served = served(&[(first_repo, 9_000), (second_repo, 1_000)]);
+        assert_eq!(
+            queue
+                .peek_fair(&HashSet::new(), &load, &last_served)
+                .map(|job| job.job_id),
+            Some(second.job_id)
+        );
     }
 
     #[test]
@@ -545,7 +686,7 @@ mod tests {
 
         assert_eq!(
             queue
-                .peek_fair(&HashSet::new(), &load)
+                .peek_fair(&HashSet::new(), &load, &HashMap::new())
                 .map(|job| job.job_id),
             Some(urgent_job.job_id)
         );
@@ -711,12 +852,15 @@ mod tests {
 
         // The report ordering must agree with what dispatch actually
         // selects: priority first, then the unloaded repo, then FIFO.
-        let order = queue.fair_order(&load);
+        let order = queue.fair_order(&load, &HashMap::new());
         assert_eq!(order[0].job_id, high_on_busy.job_id);
         assert_eq!(order[1].job_id, normal_on_idle.job_id);
         assert_eq!(order[2].job_id, normal_on_busy.job_id);
         assert_eq!(
-            queue.peek_fair(&HashSet::new(), &load).unwrap().job_id,
+            queue
+                .peek_fair(&HashSet::new(), &load, &HashMap::new())
+                .unwrap()
+                .job_id,
             order[0].job_id,
             "the report head and the dispatch head must be the same job"
         );

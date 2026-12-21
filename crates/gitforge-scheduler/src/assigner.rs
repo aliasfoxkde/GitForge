@@ -330,6 +330,14 @@ pub struct SchedulerState {
     /// In-memory mirror of each queued job's last deferral reason (#338),
     /// served by queue status between durable writes.
     pub deferred_reasons: HashMap<JobId, String>,
+    /// When each repository was last handed a job, in milliseconds since the
+    /// epoch. The fair ordering uses it as the round-robin between
+    /// repositories: with equal running load, the repository served least
+    /// recently goes first. Without it, the queue fell through to FIFO the
+    /// moment the runner went idle, and the repository holding the older
+    /// backlog took the runner's exclusive resource again before a
+    /// repository that had not been served at all could take it.
+    pub repo_last_served: HashMap<RepoId, i64>,
     /// Runners whose execution of a job ended in `infrastructure_failure`,
     /// with the ban timestamp. The assigner refuses to place a requeued
     /// attempt back on a banned runner while the ban is fresh
@@ -461,6 +469,7 @@ impl SchedulerState {
             job_assigned_at: HashMap::new(),
             cancelled_jobs: std::collections::HashSet::new(),
             deferred_reasons: HashMap::new(),
+            repo_last_served: HashMap::new(),
             storage_lease_blocked_runners: HashMap::new(),
             infrastructure_failed_runners: HashMap::new(),
             infrastructure_attempts: HashMap::new(),
@@ -1933,12 +1942,17 @@ impl Scheduler {
                 for (_, _, running_repo) in state.assigned_jobs.values() {
                     *running_by_repo.entry(*running_repo).or_default() += 1;
                 }
+                let last_served_by_repo = state.repo_last_served.clone();
 
                 // Peek at next eligible job
-                let job = match state.queue.peek_fair(&skipped, &running_by_repo) {
-                    Some(j) => j,
-                    None => break 'phase1 AdmissionDecision::Exhausted,
-                };
+                let job =
+                    match state
+                        .queue
+                        .peek_fair(&skipped, &running_by_repo, &last_served_by_repo)
+                    {
+                        Some(j) => j,
+                        None => break 'phase1 AdmissionDecision::Exhausted,
+                    };
 
                 let job_id = job.job_id;
                 let pipeline_run_id = job.pipeline_run_id;
@@ -2223,6 +2237,10 @@ impl Scheduler {
                                 pending.job_id,
                                 (pending.runner_id, pending.pipeline_run_id, pending.repo_id),
                             );
+                            // Remember when this repository was served, so the
+                            // next tie between repositories is broken by
+                            // round-robin instead of by backlog age.
+                            state.repo_last_served.insert(pending.repo_id, now_millis());
                             tracing::info!(
                                 "assigned job {} to runner {}",
                                 pending.job_id,
@@ -2466,7 +2484,9 @@ impl Scheduler {
             for (_, _, running_repo) in state.assigned_jobs.values() {
                 *running_by_repo.entry(*running_repo).or_default() += 1;
             }
-            let fair_order = state.queue.fair_order(&running_by_repo);
+            let fair_order = state
+                .queue
+                .fair_order(&running_by_repo, &state.repo_last_served);
             let online_runners = state
                 .runners
                 .values()
