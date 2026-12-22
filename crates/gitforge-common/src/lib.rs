@@ -7,6 +7,7 @@
 //! - Time utilities
 
 pub mod build;
+pub mod defer_reason;
 pub mod error;
 pub mod fault;
 pub mod ids;

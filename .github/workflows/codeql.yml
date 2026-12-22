@@ -18,8 +18,9 @@ jobs:
     name: Analyze
     runs-on: ${{ !github.event.pull_request.head.repo.fork && fromJSON('["self-hosted", "linux", "x64", "gitforge-github"]') || 'ubuntu-latest' }}
     # Rust query evaluation can exceed the default job budget on this
-    # multi-crate workspace; keep the guard bounded but allow completion.
-    timeout-minutes: 45
+    # multi-crate workspace; the 45-minute guard was hit on run 50041623937
+    # (45m28s), so allow a bounded but sufficient completion window.
+    timeout-minutes: 75
     env:
       # The self-hosted runner uses a host-build-lease wrapper that blocks
       # --workspace builds unless GITHUB_ACTIONS is true. Without this the
