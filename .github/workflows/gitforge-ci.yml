@@ -168,12 +168,33 @@ jobs:
           fi
           TARGET_REF="refs/heads/$TARGET_BRANCH"
 
-          # The commit object must be present locally before it can be pushed.
-          # actions/checkout fetches the merge ref for pull requests, which
-          # does not contain the head commit.
+          # The commit *and its whole ancestry* must be present locally
+          # before the push. The platform has to receive every object it
+          # lacks, and a head commit whose parents are missing locally is
+          # pushed as an incomplete history: the platform refused it as a
+          # non-fast-forward even though the published commit was a
+          # descendant of the tip it already held. The mirror's main and the
+          # platform's main are different lineages, so the ancestry of a
+          # merge commit is exactly what the platform does not have.
+          #
+          # This job has no checkout step, so the repository is created here.
+          if [ ! -d .git ]; then
+            git init --quiet
+          fi
+          if ! git config --get remote.origin.url >/dev/null 2>&1; then
+            git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          fi
+          # A shallow clone cannot be pushed: deepen it to the full history
+          # of the branch that carries the head commit.
+          if [ -f .git/shallow ]; then
+            git fetch --no-tags --unshallow origin || true
+          fi
           if ! git cat-file -e "$SHA^{commit}" 2>/dev/null; then
-            git fetch --no-tags --depth=1 origin "$SHA" ||
-              git fetch --no-tags --depth=1 origin "+refs/pull/$PR_NUMBER/head:refs/remotes/origin/pr-head"
+            if [ "$EVENT_NAME" = "pull_request" ]; then
+              git fetch --no-tags origin "+refs/pull/$PR_NUMBER/head:refs/remotes/origin/pr-head"
+            else
+              git fetch --no-tags origin "+$EVENT_REF:refs/remotes/origin/event-ref"
+            fi
           fi
           git cat-file -e "$SHA^{commit}"
 
@@ -187,7 +208,19 @@ jobs:
           if [ "$REMOTE_SHA" = "$SHA" ]; then
             echo "Commit $SHA is already published at $TARGET_REF; nothing to push."
           else
-            git "${GIT_AUTH[@]}" push "$GITFORGE_GIT_URL" "$SHA:$TARGET_REF"
+            # The mirror namespace belongs to this job and to nothing else:
+            # the platform holds no other refs under mirror/, so a published
+            # head that is not a descendant of the previous one (a rebased or
+            # force-pushed branch, a reconciled mirror) replaces the old tip
+            # instead of failing as a non-fast-forward. The lease pins the
+            # replacement to the tip this job just read, so a concurrent
+            # publication is still refused.
+            if [ -n "$REMOTE_SHA" ]; then
+              git "${GIT_AUTH[@]}" push --force-with-lease="$TARGET_REF:$REMOTE_SHA" \
+                "$GITFORGE_GIT_URL" "$SHA:$TARGET_REF"
+            else
+              git "${GIT_AUTH[@]}" push "$GITFORGE_GIT_URL" "$SHA:$TARGET_REF"
+            fi
             echo "Published $SHA at $TARGET_REF; the platform push trigger starts the run."
           fi
 
