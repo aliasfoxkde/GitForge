@@ -67,7 +67,6 @@ jobs:
       commit: ${{ steps.publish.outputs.commit }}
       build_status: ${{ steps.publish.outputs.status }}
       target_ref: ${{ steps.publish.outputs.target_ref }}
-      api_token: ${{ steps.mint.outputs.api_token }}
     steps:
       # Topology (2026-12-13, corrected):
       #
@@ -120,29 +119,6 @@ jobs:
             echo "GITFORGE_POLL_INTERVAL_SECONDS must be a positive integer" >&2
             exit 1
           }
-      # Mint a short-lived API token for this run. The token is passed to
-      # the poll job as a step output; it is never echoed into the log.
-      - name: Mint a GitForge API token
-        id: mint
-        env:
-          GITFORGE_API_URL: ${{ vars.GITFORGE_API_URL }}
-          GITFORGE_API_USER: ${{ vars.GITFORGE_API_USER }}
-          GITFORGE_API_PASSWORD: ${{ secrets.GITFORGE_API_PASSWORD }}
-        run: |
-          set -euo pipefail
-          # The payload travels on stdin: a command line would expose the
-          # password in the process list of the runner.
-          TOKEN=$(jq -n --arg u "$GITFORGE_API_USER" --arg p "$GITFORGE_API_PASSWORD" \
-                    '{username:$u,password:$p}' \
-                  | curl --silent --show-error --fail-with-body --max-time 30 \
-                      -X POST "$GITFORGE_API_URL/auth/login" \
-                      -H 'Content-Type: application/json' --data @- \
-                  | jq -r '.token // empty')
-          if [ -z "$TOKEN" ]; then
-            echo "GitForge login did not return a token; check GITFORGE_API_USER/GITFORGE_API_PASSWORD" >&2
-            exit 1
-          fi
-          echo "api_token=$TOKEN" >> "$GITHUB_OUTPUT"
       - name: Publish the commit to GitForge
         id: publish
         env:
@@ -242,11 +218,31 @@ jobs:
       - name: Poll for build completion
         id: poll
         env:
-          # The token minted by the publish job for this run.
-          GITFORGE_API_TOKEN: ${{ needs.publish-build.outputs.api_token }}
+          # The poll job mints its own API token. The publish job cannot hand
+          # one over: GitHub refuses to pass a job output whose value looks
+          # like a secret ("Skip output 'api_token' since it may contain
+          # secret"), so the receiving job saw an empty token and every
+          # request was rejected with HTTP 401.
+          GITFORGE_API_URL: ${{ vars.GITFORGE_API_URL }}
+          GITFORGE_API_USER: ${{ vars.GITFORGE_API_USER }}
+          GITFORGE_API_PASSWORD: ${{ secrets.GITFORGE_API_PASSWORD }}
         run: |
           set -euo pipefail
           echo "Build enqueued, polling GitForge for status..."
+          # Mint a short-lived API token here, from the account password:
+          # access tokens expire after 7 days, so a stored token would
+          # silently break the bridge every week. The payload travels on
+          # stdin so the password never reaches the process list.
+          TOKEN=$(jq -n --arg u "$GITFORGE_API_USER" --arg p "$GITFORGE_API_PASSWORD" \
+                    '{username:$u,password:$p}' \
+                  | curl --silent --show-error --fail-with-body --max-time 30 \
+                      -X POST "$GITFORGE_API_URL/auth/login" \
+                      -H 'Content-Type: application/json' --data @- \
+                  | jq -r '.token // empty')
+          if [ -z "$TOKEN" ]; then
+            echo "GitForge login did not return a token; check GITFORGE_API_USER/GITFORGE_API_PASSWORD" >&2
+            exit 1
+          fi
           RUN_ID='${{ needs.publish-build.outputs.run_id }}'
           COMMIT='${{ needs.publish-build.outputs.commit }}'
           STATUS_URL="$GITFORGE_API_URL/api/pipeline-runs/$RUN_ID"
@@ -265,13 +261,13 @@ jobs:
             local HTTP_CODE
             HTTP_CODE=$(curl --silent --show-error --output /tmp/gitforge-runs.json \
               --write-out '%{http_code}' --max-time 30 \
-              -H "Authorization: Bearer $GITFORGE_API_TOKEN" \
+              -H "Authorization: Bearer $TOKEN" \
               -H "Accept: application/json" \
               "$GITFORGE_API_URL/api/pipeline-runs?repo_id=$GITFORGE_REPO_ID&order=desc&limit=50" || true)
             case "$HTTP_CODE" in
               200) ;;
               401|403)
-                echo "GitForge rejected the status credential (HTTP $HTTP_CODE) while resolving the run; fix GITFORGE_API_TOKEN — this is not a missing run" >&2
+                echo "GitForge rejected the status credential (HTTP $HTTP_CODE) while resolving the run; fix GITFORGE_API_USER/GITFORGE_API_PASSWORD — this is not a missing run" >&2
                 exit 2
                 ;;
               *)
@@ -301,13 +297,13 @@ jobs:
             fi
             POLL_HTTP=$(curl --silent --show-error --output /tmp/gitforge-run.json \
               --write-out '%{http_code}' --max-time 30 \
-              -H "Authorization: Bearer $GITFORGE_API_TOKEN" \
+              -H "Authorization: Bearer $TOKEN" \
               -H "Accept: application/json" \
               "$STATUS_URL" || true)
             case "$POLL_HTTP" in
               200) ;;
               401|403)
-                echo "GitForge rejected the status credential (HTTP $POLL_HTTP) for run $RUN_ID; fix GITFORGE_API_TOKEN — this is not a missing run" >&2
+                echo "GitForge rejected the status credential (HTTP $POLL_HTTP) for run $RUN_ID; fix GITFORGE_API_USER/GITFORGE_API_PASSWORD — this is not a missing run" >&2
                 echo "terminal_status=auth_error" >> "$GITHUB_OUTPUT"
                 exit 2
                 ;;
