@@ -4256,7 +4256,10 @@ async fn reconcile_live_engines(
                 run.id,
                 run.pipeline_id,
                 run.repo_id,
-                definition,
+                // The definition is read again after the workspace recovery
+                // below (the legacy-name normalization needs it), so the
+                // rebuild takes a copy rather than the original.
+                definition.clone(),
                 &durable_rows,
             )
             .await
