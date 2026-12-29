@@ -25,9 +25,20 @@ main (production)
 
 The authoritative CI chain is this repo's self-hosted pipeline
 (`.gitforge.yml`:
-`fmt → clippy (+ rustdoc gate) → test → coverage` on `dsc-ci-rust:8`,
-linear chain, one shared workspace per run). A push to the GitForge
-remote triggers it automatically.
+`detect-changes → lint → fmt → clippy → test → docker-integration →
+coverage → fuzz → release-contract` on the pre-built `dsc-ci-rust:<tag>`
+image, a linear chain with one shared workspace per run). A push to the
+GitForge remote triggers it automatically.
+
+The cargo jobs run offline against the crate registry baked into that
+image, so the image must be built from the commit's own lockfiles. When
+the lockfiles move, the baked cache stops matching and every cargo job
+fails in seconds with "candidate versions found which didn't match". Two
+commands cover that class: `scripts/ci-image-build.sh <tag>` rebuilds the
+image from the current commit's lockfiles and points `.gitforge.yml` at
+the new tag, and `scripts/ci-image-lock-check.sh` — the first step of the
+`detect-changes` job — reports a stale image once, with both digests and
+the rebuild command, before the cargo jobs start.
 
 GitHub Actions workflows mirror the checks for the public record, but a
 red GitHub run is **not** a code-failure signal on this instance (the
