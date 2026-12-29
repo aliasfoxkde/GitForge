@@ -143,10 +143,10 @@ pub struct ApiAuth {
 impl ApiAuth {
     /// Create a new API authenticator
     pub fn new(jwt_secret: &str) -> Self {
-        let encoding_key = EncodingKey::from_secret(jwt_secret.as_bytes())
-            .expect("JWT secret must not be empty");
-        let decoding_key = DecodingKey::from_secret(jwt_secret.as_bytes())
-            .expect("JWT secret must not be empty");
+        let encoding_key =
+            EncodingKey::from_secret(jwt_secret.as_bytes()).expect("JWT secret must not be empty");
+        let decoding_key =
+            DecodingKey::from_secret(jwt_secret.as_bytes()).expect("JWT secret must not be empty");
 
         Self {
             jwt_secret: jwt_secret.to_string(),
