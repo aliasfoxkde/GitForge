@@ -185,7 +185,20 @@ for unit in "${units[@]}"; do
     # unsupervised.
     query_unit="$unit"
     scope_flags=(--user)
+    user_unit_candidates=("$unit")
+    if [[ "$bin_name" == runner ]]; then
+        # The Fedora runner is managed by a dedicated user unit, while older
+        # installs use gitforge-runner.service. Probe both names before
+        # calling a live runner unsupervised.
+        user_unit_candidates+=(gitforge-runner-fedora.service)
+    fi
     if command -v systemctl >/dev/null 2>&1; then
+        for user_candidate in "${user_unit_candidates[@]}"; do
+            if systemctl --user is-active "$user_candidate" >/dev/null 2>&1; then
+                query_unit="$user_candidate"
+                break
+            fi
+        done
         sys_pid=$(systemctl show "gitforge@${bin_name}.service" --value --property=ExecMainPID 2>/dev/null || true)
         sys_active=$(systemctl is-active "gitforge@${bin_name}.service" 2>/dev/null) || sys_active="inactive"
         # A masked system-scope instance is a component this host deliberately

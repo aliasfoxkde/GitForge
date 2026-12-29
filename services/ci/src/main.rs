@@ -1801,7 +1801,7 @@ async fn reconcile_orphaned_runs_filtered(
         // are merely waiting for runner capacity (observed 2026-09-16: a run
         // created 2m02s earlier was cancelled mid-flight by this pass). Skip
         // the run and let the next periodic pass re-read it.
-        let jobs = match gitforge_db::queries::JobQueries::list_by_run(pool, run.id).await {
+        let mut jobs = match gitforge_db::queries::JobQueries::list_by_run(pool, run.id).await {
             Ok(jobs) => jobs,
             Err(error) => {
                 tracing::warn!(
@@ -1813,6 +1813,11 @@ async fn reconcile_orphaned_runs_filtered(
             }
         };
         let definition = run_definition(pool, run.pipeline_id).await;
+        if let Some(definition) = &definition {
+            if let Some(normalized) = normalize_legacy_job_names(&jobs, definition) {
+                jobs = normalized;
+            }
+        }
         // Make doom durable before measuring the run: a failed, timed-out,
         // or cancelled row dooms every not-yet-dispatched row downstream of
         // it. The engine performs this cascade in memory
@@ -4068,6 +4073,41 @@ fn engine_states_match(
         })
 }
 
+/// Older CI versions persisted jobs as `job-<uuid>` instead of using the
+/// pipeline stage name. Recovery is keyed by stage name, so those rows were
+/// invisible to the rebuilt graph and each redrive created another head job.
+/// Recover a legacy name only when its persisted command list and image map
+/// to exactly one unclaimed pipeline job. Ambiguous definitions stay
+/// untouched and fail closed.
+fn normalize_legacy_job_names(
+    rows: &[gitforge_db::models::Job],
+    definition: &PipelineDefinition,
+) -> Option<Vec<gitforge_db::models::Job>> {
+    let mut normalized = rows.to_vec();
+    let mut claimed: HashSet<String> = normalized
+        .iter()
+        .filter(|row| row.name != format!("job-{}", row.id))
+        .map(|row| row.name.clone())
+        .collect();
+
+    for row in normalized
+        .iter_mut()
+        .filter(|row| row.name == format!("job-{}", row.id))
+    {
+        let mut matches = definition.jobs.iter().filter(|job| {
+            let plan = execution_plan(job, None);
+            plan.commands == row.commands && plan.image == row.image
+        });
+        let matched = matches.next()?;
+        if matches.next().is_some() || !claimed.insert(matched.name.clone()) {
+            return None;
+        }
+        row.name.clone_from(&matched.name);
+    }
+
+    Some(normalized)
+}
+
 #[cfg(test)]
 fn engine_has_in_flight_job(state: &gitforge_ci::engine::CiEngineState) -> bool {
     state.jobs.values().any(|job| {
@@ -4130,6 +4170,13 @@ async fn reconcile_live_engines(
                 tracing::warn!(run = %run.id, %error, "engine rebuild skipped: job list unreadable");
                 continue;
             }
+        };
+        let Some(rows) = normalize_legacy_job_names(&rows, &definition) else {
+            tracing::warn!(
+                run = %run.id,
+                "engine rebuild skipped: legacy job names do not map uniquely to pipeline stages"
+            );
+            continue;
         };
         if rows.is_empty() {
             continue;
@@ -4261,6 +4308,13 @@ async fn reconcile_live_engines(
                 tracing::warn!(run = %run.id, %error, "engine reconciliation skipped: latest job rows unreadable");
                 continue;
             }
+        };
+        let Some(latest_rows) = normalize_legacy_job_names(&latest_rows, &definition) else {
+            tracing::debug!(
+                run = %run.id,
+                "engine reconciliation skipped: latest legacy job names are ambiguous"
+            );
+            continue;
         };
         let latest_durable_rows: Option<Vec<_>> = latest_rows
             .iter()
@@ -4469,6 +4523,33 @@ mod tests {
             .restore(gitforge_common::JobStatus::Assigned, None);
         assert!(!engine_states_match(&state, &assigned_state));
         assert!(engine_has_in_flight_job(&assigned_state));
+    }
+
+    #[test]
+    fn legacy_job_names_are_recovered_from_unique_durable_definitions() {
+        let definition = create_default_pipeline("legacy-redrive");
+        let job_definition = &definition.jobs[0];
+        let job_id = gitforge_common::JobId::new();
+        let plan = execution_plan(job_definition, None);
+        let mut row = gitforge_db::models::Job::new(
+            gitforge_common::PipelineRunId::new(),
+            format!("job-{job_id}"),
+        );
+        row.id = job_id;
+        row.commands = plan.commands;
+        row.image = plan.image;
+
+        let normalized = normalize_legacy_job_names(&[row.clone()], &definition)
+            .expect("unique legacy definition should map");
+        assert_eq!(normalized[0].name, job_definition.name);
+
+        let duplicate_id = gitforge_common::JobId::new();
+        let mut duplicate = row;
+        duplicate.id = duplicate_id;
+        duplicate.name = format!("job-{duplicate_id}");
+        assert!(
+            normalize_legacy_job_names(&[normalized[0].clone(), duplicate], &definition).is_none()
+        );
     }
 
     #[test]
