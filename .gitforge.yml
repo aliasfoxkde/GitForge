@@ -34,7 +34,7 @@
 #   because all jobs of one run share the SAME workspace directory on this
 #   runner. Concurrent jobs would run cargo against the same target/
 #   directory and corrupt each other's build locks.
-# - The image is pre-built on the host (dsc-ci-rust:20 — cargo, clippy,
+# - The image is pre-built on the host (dsc-ci-rust:28 — cargo, clippy,
 #   rustfmt, llvm-tools + cargo-llvm-cov for the coverage gate, python3
 #   for the route-docs drift gate, and the GitForge workspace cargo
 #   registry cache baked in for offline builds).
@@ -52,6 +52,11 @@
 #   serde 1.0.230 un-yank bump: tag 19's baked registry carried only the
 #   yanked 1.0.229, so the clippy job failed offline with "failed to
 #   download serde v1.0.230".
+#   Tag 28 was built on Fedora from this branch's Cargo.lock after the
+#   cargo-group bump (#407) locked thiserror 2.0.24: tag 20's baked
+#   registry carried only thiserror 2.0.21, so the clippy job failed
+#   offline with "candidate versions found which didn't match" and every
+#   other cargo job on that run died with it.
 #   Rebuild and bump the tag whenever Cargo.lock changes or the baked
 #   tooling changes — a stale cache fails every cargo job in seconds with
 #   "candidate versions found which didn't match" (v11 baked the
@@ -86,7 +91,7 @@ trigger_on:
 environment: {}
 jobs:
   - name: detect-changes
-    image: dsc-ci-rust:20
+    image: dsc-ci-rust:28
     steps:
       - name: Enumerate changed files and classify
         # Populates CI_CHANGE_* vars used by downstream skip_if conditions.
@@ -95,7 +100,7 @@ jobs:
     timeout: 5m
 
   - name: lint
-    image: dsc-ci-rust:20
+    image: dsc-ci-rust:28
     needs: [detect-changes]
     steps:
       - name: Shellcheck (including extensionless ops scripts)
@@ -155,7 +160,7 @@ jobs:
     timeout: 10m
 
   - name: fmt
-    image: dsc-ci-rust:20
+    image: dsc-ci-rust:28
     needs: [lint]
     # Capability matching, exercised on the canonical pipeline: this job is
     # only schedulable on a runner whose advertised labels cover both
@@ -180,7 +185,7 @@ jobs:
     timeout: 15m
 
   - name: clippy
-    image: dsc-ci-rust:20
+    image: dsc-ci-rust:28
     needs: [fmt]
     cache:
       # Compiled-artifact cache: the runner bind-mounts a host directory
@@ -205,7 +210,7 @@ jobs:
     timeout: 60m
 
   - name: test
-    image: dsc-ci-rust:20
+    image: dsc-ci-rust:28
     needs: [clippy]
     cache:
       # Compiled-artifact cache: the runner bind-mounts a host directory
@@ -239,7 +244,7 @@ jobs:
     timeout: 90m
 
   - name: docker-integration
-    image: dsc-ci-rust:20
+    image: dsc-ci-rust:28
     needs: [test]
     cache:
       # Compiled-artifact cache: the runner bind-mounts a host directory
@@ -289,7 +294,7 @@ jobs:
     timeout: 30m
 
   - name: coverage
-    image: dsc-ci-rust:20
+    image: dsc-ci-rust:28
     needs: [docker-integration]
     cache:
       # Compiled-artifact cache: the runner bind-mounts a host directory
@@ -392,7 +397,7 @@ jobs:
     timeout: 90m
 
   - name: fuzz
-    image: dsc-ci-rust:20
+    image: dsc-ci-rust:28
     needs: [coverage]
     skip_if: '[[ "$CI_CHANGE_INCLUDE_CODE" == "1" || "$CI_CHANGE_INCLUDE_CRATES" == "1" ]]'
     steps:
@@ -427,7 +432,7 @@ jobs:
   - name: release-contract
     # The CI image already ships python3; reusing it avoids a second
     # image pull per run.
-    image: dsc-ci-rust:20
+    image: dsc-ci-rust:28
     needs: [coverage]
     steps:
       - name: Verify release bundle contract
