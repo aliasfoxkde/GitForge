@@ -313,7 +313,8 @@ async fn test_auth_with_expired_claims() {
     let token = encode(
         &Header::default(),
         &claims,
-        &jsonwebtoken::EncodingKey::from_secret("test-secret".as_bytes()),
+        &jsonwebtoken::EncodingKey::from_secret("test-secret".as_bytes())
+            .expect("test secret is non-empty"),
     )
     .unwrap();
 

@@ -23,7 +23,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 
 # UI
-rpassword = "7"
+rpassword = "8"
 dirs = "7"
 toml = "1.1"
 

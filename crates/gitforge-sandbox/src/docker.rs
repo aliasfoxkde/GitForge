@@ -417,7 +417,13 @@ impl DockerSandbox {
     async fn ensure_image(&self, image: &str) -> Result<()> {
         if let Some(ref docker) = self.docker {
             // Check if image already exists locally before pulling
-            match docker.inspect_image(image).await {
+            match docker
+                .inspect_image(
+                    image,
+                    None::<bollard::query_parameters::InspectImageOptions>,
+                )
+                .await
+            {
                 Ok(_) => {
                     tracing::info!("Image already exists locally: {}", image);
                     return Ok(());

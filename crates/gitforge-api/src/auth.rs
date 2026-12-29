@@ -142,9 +142,18 @@ pub struct ApiAuth {
 
 impl ApiAuth {
     /// Create a new API authenticator
+    ///
+    /// # Panics
+    ///
+    /// Panics if `jwt_secret` is empty. In production, the secret is
+    /// validated by `require_strong_jwt_secret` before `ApiServer::new` is
+    /// called; tests always use non-empty secrets.
+    #[allow(clippy::expect_used)]
     pub fn new(jwt_secret: &str) -> Self {
-        let encoding_key = EncodingKey::from_secret(jwt_secret.as_bytes());
-        let decoding_key = DecodingKey::from_secret(jwt_secret.as_bytes());
+        let encoding_key = EncodingKey::from_secret(jwt_secret.as_bytes())
+            .expect("JWT secret must be non-empty (validated at startup)");
+        let decoding_key = DecodingKey::from_secret(jwt_secret.as_bytes())
+            .expect("JWT secret must be non-empty (validated at startup)");
 
         Self {
             jwt_secret: jwt_secret.to_string(),
@@ -384,7 +393,7 @@ mod tests {
         let token = encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret("test-secret".as_bytes()),
+            &EncodingKey::from_secret("test-secret".as_bytes()).expect("test secret is non-empty"),
         )
         .unwrap();
         assert!(auth.fast_path_precheck(&token).is_err());
