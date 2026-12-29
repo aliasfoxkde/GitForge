@@ -2514,11 +2514,14 @@ impl Scheduler {
         };
         // An in-memory scheduler has no durable state to count: `None`
         // serializes as null, honestly distinguishing "no durable store"
-        // from "a durable store reports zero pending".
-        let durable_pending = self
+        // from "a durable store reports zero queued".
+        let durable_queued_total = self
             .db_pool
             .as_ref()
             .map(|_| durable_queued_count.max(0) as usize);
+        // Deprecated alias: it always carried the queued count, despite its
+        // name. Kept for existing v2 consumers for one transition window.
+        let durable_pending = durable_queued_total;
 
         // Names for the in-memory view come from the durable rows; a job
         // not yet persisted still reports with its scheduler-side fallback.
@@ -2588,6 +2591,7 @@ impl Scheduler {
         });
 
         Ok(QueueStatus {
+            durable_queued: durable_queued_total,
             durable_pending,
             in_memory_queued,
             assigned_jobs,
@@ -3261,6 +3265,10 @@ pub struct DispatchLatencyReport {
 /// Read-only queue admission telemetry exposed by the scheduler API.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueueStatus {
+    /// Durable rows that are dispatchable now (`status = queued`).
+    pub durable_queued: Option<usize>,
+    /// Deprecated alias for [`Self::durable_queued`]; planned `pending`
+    /// rows were never counted.
     pub durable_pending: Option<usize>,
     pub in_memory_queued: usize,
     pub assigned_jobs: usize,
