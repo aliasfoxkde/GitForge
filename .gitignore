@@ -91,3 +91,7 @@ releases/
 
 # Scratch/temp dirs kept in the repo but never tracked.
 tmp/
+
+# Local worktrees are checkouts, not source; the branch they track is what
+# carries the work.
+.worktrees/
