@@ -774,6 +774,9 @@ async fn get_queue_status(State(state): State<SchedulerServerState>) -> impl Int
             StatusCode::OK,
             Json(serde_json::json!({
                 "contract_version": "scheduler.queue.v2",
+                // durable_queued is the accurate name; durable_pending is a
+                // deprecated alias kept for one transition window.
+                "durable_queued": status.durable_queued,
                 "durable_pending": status.durable_pending,
                 "in_memory_queued": status.in_memory_queued,
                 "assigned_jobs": status.assigned_jobs,
@@ -1699,7 +1702,11 @@ mod tests {
             .await
             .unwrap();
         let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(payload["durable_pending"], 1);
+        assert_eq!(payload["durable_queued"], 1);
+        assert_eq!(
+            payload["durable_pending"], payload["durable_queued"],
+            "the deprecated alias carries the same count during the transition"
+        );
         assert_eq!(payload["in_memory_queued"], 0);
         // The durable row is not mirrored in this scheduler's queue (fresh
         // instance, recovery not run), so the report must say so: this is

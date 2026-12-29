@@ -339,15 +339,18 @@ GET /queue/status  *(CI orchestrator, port 42781 — not the API gateway)*
 ```
 
 The authenticated scheduler/runner boundary exposes read-only admission
-telemetry. `durable_pending` is the number of `pending` or `queued` database
-rows, `in_memory_queued` is the scheduler's current queue depth,
-`assigned_jobs` is the number of active assignments, and `online_runners` is
-the in-memory online-runner count. `durable_pending` is `null` for an
-in-memory scheduler without a database.
+telemetry. `durable_queued` is the number of durable rows that are
+dispatchable now (`status = queued`); planned DAG stages parked at `pending`
+are not counted. `durable_pending` is a deprecated alias carrying the same
+count for one transition window. `in_memory_queued` is the scheduler's
+current queue depth, `assigned_jobs` is the number of active assignments, and
+`online_runners` is the in-memory online-runner count. Both durable fields
+are `null` for an in-memory scheduler without a database.
 
 ```json
 {
-  "contract_version": "scheduler.queue.v1",
+  "contract_version": "scheduler.queue.v2",
+  "durable_queued": 156,
   "durable_pending": 156,
   "in_memory_queued": 156,
   "assigned_jobs": 1,
