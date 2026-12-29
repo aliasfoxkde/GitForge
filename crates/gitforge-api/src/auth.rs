@@ -393,8 +393,7 @@ mod tests {
         let token = encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret("test-secret".as_bytes())
-                .expect("test secret is non-empty"),
+            &EncodingKey::from_secret("test-secret".as_bytes()).expect("test secret is non-empty"),
         )
         .unwrap();
         assert!(auth.fast_path_precheck(&token).is_err());
