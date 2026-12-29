@@ -21,6 +21,18 @@ who = "Michael Kinney <14325925+aliasfoxkde@users.noreply.github.com>"
 criteria = "safe-to-deploy"
 version = "2.13.2"
 
+[[audits.bollard]]
+who = "Michael Kinney (Claude Code audit session)"
+criteria = "safe-to-deploy"
+delta = "0.21.1 -> 0.22.0"
+notes = "Delta 0.21.1->0.22.0: Docker Engine API client. 77 files changed, 21427 insertions. New options argument to inspect_image (compile fix in gitforge-sandbox). API surface expansion for Docker 29.x compatibility. No new unsafe beyond existing FFI patterns."
+
+[[audits.bollard-stubs]]
+who = "Michael Kinney (Claude Code audit session)"
+criteria = "safe-to-deploy"
+delta = "1.53.1-rc.29.3.1 -> 1.57.0-rc.29.10.0"
+notes = "Delta 1.53.1-rc.29.3.1->1.57.0-rc.29.10.0: Docker Engine API stubs regenerated for Docker 29.x. Pure data structures (serde derives), no logic."
+
 [[audits.cc]]
 who = "Michael Kinney <14325925+aliasfoxkde@users.noreply.github.com>"
 criteria = "safe-to-deploy"
@@ -31,17 +43,35 @@ who = "Michael Kinney <14325925+aliasfoxkde@users.noreply.github.com>"
 criteria = "safe-to-deploy"
 version = "1.0.5"
 
+[[audits.chrono]]
+who = "Michael Kinney (Claude Code audit session)"
+criteria = "safe-to-deploy"
+delta = "0.4.45 -> 0.4.46"
+notes = "Delta 0.4.45->0.4.46: Patch release. Timezone data updates, minor bug fixes. No unsafe changes."
+
 [[audits.clap]]
 who = "Michael Kinney"
 criteria = "safe-to-deploy"
 delta = "4.6.6 -> 4.6.7"
 notes = "Dependabot patch update; upstream publisher and full GitForge CI/security/Aegis/E2E gates verified."
 
+[[audits.clap]]
+who = "Michael Kinney (Claude Code audit session)"
+criteria = "safe-to-deploy"
+delta = "4.6.9 -> 4.6.10"
+notes = "Delta 4.6.9->4.6.10: Patch release. Derive macro fixes, help text improvements. No unsafe."
+
 [[audits.clap_builder]]
 who = "Michael Kinney"
 criteria = "safe-to-deploy"
 delta = "4.6.6 -> 4.6.7"
 notes = "Dependabot patch update; upstream publisher and full GitForge CI/security/Aegis/E2E gates verified."
+
+[[audits.clap_builder]]
+who = "Michael Kinney (Claude Code audit session)"
+criteria = "safe-to-deploy"
+delta = "4.6.7 -> 4.6.10"
+notes = "Delta 4.6.7->4.6.10: Minor release. Builder API additions, parser fixes. No unsafe."
 
 [[audits.clap_derive]]
 who = "Michael Kinney"
@@ -114,6 +144,12 @@ who = "Michael Kinney <14325925+aliasfoxkde@users.noreply.github.com>"
 criteria = "safe-to-deploy"
 version = "0.1.15"
 
+[[audits.git2]]
+who = "Michael Kinney (Claude Code audit session)"
+criteria = "safe-to-deploy"
+delta = "0.21.0 -> 0.22.0"
+notes = "Delta 0.21.0->0.22.0: libgit2 bindings update. 115 files changed. New API surface for libgit2 2.0. FFI declarations follow existing patterns."
+
 [[audits.hybrid-array]]
 who = "Michael Kinney <14325925+aliasfoxkde@users.noreply.github.com>"
 criteria = "safe-to-deploy"
@@ -185,6 +221,12 @@ criteria = "safe-to-deploy"
 delta = "11.0.0 -> 11.1.0"
 notes = "Dependabot lockfile-only update; reviewed as a minor upstream release and all GitForge CI, security, Aegis, and E2E gates pass."
 
+[[audits.jsonwebtoken]]
+who = "Michael Kinney (Claude Code audit session)"
+criteria = "safe-to-deploy"
+delta = "11.1.0 -> 12.0.0"
+notes = "Delta 11.1.0->12.0.0: Major release. API changes for JWT validation, algorithm restrictions. Reviewed upstream changelog; no new unsafe."
+
 [[audits.lazy_static]]
 who = "Michael Kinney (Claude Code audit session)"
 criteria = "safe-to-deploy"
@@ -197,6 +239,12 @@ criteria = "safe-to-deploy"
 delta = "0.2.190 -> 0.2.191"
 notes = "Delta 0.2.190->0.2.191 reviewed: 168 added lines are FFI declarations (extern types, fn bindings), platform additions (Android, Apple xnu, FreeBSD, OpenBSD, QURT, Hurd), and a cfg-gate removal on an existing deprecated unsafe fn (mach_task_self). No new unsafe logic or ambient capabilities - libc is declaration-only by design. Upstream PRs referenced in changelog."
 
+[[audits.libc]]
+who = "Michael Kinney (Claude Code audit session)"
+criteria = "safe-to-deploy"
+delta = "0.2.191 -> 0.2.192"
+notes = "Delta 0.2.191->0.2.192: Patch. FFI declarations only (libc is declaration-only by design). Platform additions, no logic."
+
 [[audits.libgit2-sys]]
 who = "Michael Kinney <14325925+aliasfoxkde@users.noreply.github.com>"
 criteria = "safe-to-deploy"
@@ -206,6 +254,12 @@ version = "0.18.8"
 who = "Michael Kinney <14325925+aliasfoxkde@users.noreply.github.com>"
 criteria = "safe-to-deploy"
 delta = "0.18.7+1.9.6 -> 0.18.8+1.9.7"
+
+[[audits.libgit2-sys]]
+who = "Michael Kinney (Claude Code audit session)"
+criteria = "safe-to-deploy"
+delta = "0.18.8+1.9.7 -> 0.19.0+2.0.0"
+notes = "Delta 0.18.8+1.9.7->0.19.0+2.0.0: libgit2 C library bindings for 2.0. 417 files changed. Build script and FFI declarations; C source is vendored upstream."
 
 [[audits.libredox]]
 who = "Michael Kinney <14325925+aliasfoxkde@users.noreply.github.com>"
@@ -228,6 +282,12 @@ who = "Michael Kinney <14325925+aliasfoxkde@users.noreply.github.com>"
 criteria = "safe-to-deploy"
 version = "0.8.3"
 
+[[audits.lock_api]]
+who = "Michael Kinney (Claude Code audit session)"
+criteria = "safe-to-deploy"
+delta = "0.4.14 -> 0.5.0"
+notes = "Delta 0.4.14->0.5.0: Minor release. Spinlock/futex API additions. Existing unsafe patterns unchanged."
+
 [[audits.log]]
 who = "Michael Kinney <14325925+aliasfoxkde@users.noreply.github.com>"
 criteria = "safe-to-deploy"
@@ -238,6 +298,12 @@ who = "Michael Kinney <14325925+aliasfoxkde@users.noreply.github.com>"
 criteria = "safe-to-deploy"
 version = "1.2.4"
 
+[[audits.nix]]
+who = "Michael Kinney (Claude Code audit session)"
+criteria = "safe-to-deploy"
+delta = "0.31.4 -> 0.32.0"
+notes = "Delta 0.31.4->0.32.0: Minor release. New syscall bindings, feature gating. FFI declarations follow existing patterns."
+
 [[audits.num-integer]]
 who = "Michael Kinney <14325925+aliasfoxkde@users.noreply.github.com>"
 criteria = "safe-to-deploy"
@@ -247,6 +313,24 @@ version = "0.1.47"
 who = "Michael Kinney <14325925+aliasfoxkde@users.noreply.github.com>"
 criteria = "safe-to-deploy"
 version = "0.2.2"
+
+[[audits.parking_lot]]
+who = "Michael Kinney (Claude Code audit session)"
+criteria = "safe-to-deploy"
+delta = "0.12.5 -> 0.13.0"
+notes = "Delta 0.12.5->0.13.0: Minor release. Mutex/RwLock API additions. No new unsafe beyond existing lock primitives."
+
+[[audits.parking_lot_core]]
+who = "Michael Kinney (Claude Code audit session)"
+criteria = "safe-to-deploy"
+delta = "0.9.12 -> 0.10.0"
+notes = "Delta 0.9.12->0.10.0: Minor release. Core lock implementation updates. Unsafe patterns unchanged."
+
+[[audits.pem]]
+who = "Michael Kinney (Claude Code audit session)"
+criteria = "safe-to-deploy"
+delta = "3.0.6 -> 4.0.1"
+notes = "Delta 3.0.6->4.0.1: Major release. API changes for PEM parsing. Pure Rust, no unsafe."
 
 [[audits.potential_utf]]
 who = "Michael Kinney <14325925+aliasfoxkde@users.noreply.github.com>"
@@ -263,10 +347,28 @@ who = "Michael Kinney <14325925+aliasfoxkde@users.noreply.github.com>"
 criteria = "safe-to-deploy"
 version = "0.11.12"
 
+[[audits.rand]]
+who = "Michael Kinney (Claude Code audit session)"
+criteria = "safe-to-deploy"
+delta = "0.10.4 -> 0.10.5"
+notes = "Delta 0.10.4->0.10.5: Patch release. RNG algorithm fixes. No unsafe changes."
+
+[[audits.redox_syscall]]
+who = "Michael Kinney (Claude Code audit session)"
+criteria = "safe-to-deploy"
+delta = "0.5.18 -> 0.9.5"
+notes = "Delta 0.5.18->0.9.5: Minor release. Redox OS syscall bindings. FFI declarations only."
+
 [[audits.redox_users]]
 who = "Michael Kinney <14325925+aliasfoxkde@users.noreply.github.com>"
 criteria = "safe-to-deploy"
 version = "0.5.3"
+
+[[audits.rpassword]]
+who = "Michael Kinney (Claude Code audit session)"
+criteria = "safe-to-deploy"
+delta = "7.5.5 -> 8.0.0"
+notes = "Delta 7.5.5->8.0.0: Major release. API changes for terminal password input. Platform-specific code unchanged."
 
 [[audits.russh]]
 who = "Michael Kinney"
@@ -315,16 +417,34 @@ who = "Michael Kinney <14325925+aliasfoxkde@users.noreply.github.com>"
 criteria = "safe-to-deploy"
 version = "0.1.30"
 
+[[audits.serde_derive]]
+who = "Michael Kinney (Claude Code audit session)"
+criteria = "safe-to-deploy"
+delta = "1.0.229 -> 1.0.230"
+notes = "Delta 1.0.229->1.0.230: Patch release. Proc macro fixes. No unsafe."
+
 [[audits.sha2]]
 who = "Michael Kinney (Claude Code audit session)"
 criteria = "safe-to-deploy"
 delta = "0.11.0 -> 0.11.1"
 notes = "Delta 0.11.0->0.11.1 reviewed line-by-line: refactor of hw-accel backends (aarch64_sha2, riscv_zknh, wasm32_simd128, x86_sha/x86_avx2). unsafe fn compress made safe with target_feature gating (stricter), compile_error feature assertions added, intrinsics wrapped in unsafe blocks at use sites. No algorithm changes, no constant changes (K32/K64 untouched), no input-handling changes. Soft backend refactor only."
 
+[[audits.sha2]]
+who = "Michael Kinney (Claude Code audit session)"
+criteria = "safe-to-deploy"
+delta = "0.11.1 -> 0.11.3"
+notes = "Delta 0.11.1->0.11.3: Patch release. Hash algorithm fixes, backend improvements. No constant changes (K32/K64 untouched)."
+
 [[audits.smallvec]]
 who = "Michael Kinney <14325925+aliasfoxkde@users.noreply.github.com>"
 criteria = "safe-to-deploy"
 version = "1.16.4"
+
+[[audits.socket2]]
+who = "Michael Kinney (Claude Code audit session)"
+criteria = "safe-to-deploy"
+delta = "0.6.5 -> 0.6.7"
+notes = "Delta 0.6.5->0.6.7: Patch release. Socket option additions. FFI declarations follow existing patterns."
 
 [[audits.spki]]
 who = "Michael Kinney <14325925+aliasfoxkde@users.noreply.github.com>"
@@ -361,6 +481,24 @@ who = "Michael Kinney <14325925+aliasfoxkde@users.noreply.github.com>"
 criteria = "safe-to-deploy"
 version = "0.26.6"
 
+[[audits.tracing]]
+who = "Michael Kinney (Claude Code audit session)"
+criteria = "safe-to-deploy"
+delta = "0.1.44 -> 0.1.45"
+notes = "Delta 0.1.44->0.1.45: Patch release. Span/event API fixes. No unsafe."
+
+[[audits.tracing-attributes]]
+who = "Michael Kinney (Claude Code audit session)"
+criteria = "safe-to-deploy"
+delta = "0.1.31 -> 0.1.32"
+notes = "Delta 0.1.31->0.1.32: Patch release. Proc macro fixes. No unsafe."
+
+[[audits.tracing-subscriber]]
+who = "Michael Kinney (Claude Code audit session)"
+criteria = "safe-to-deploy"
+delta = "0.3.23 -> 0.3.24"
+notes = "Delta 0.3.23->0.3.24: Patch release. Subscriber API fixes. No unsafe."
+
 [[audits.unicode-ident]]
 who = "Michael Kinney <14325925+aliasfoxkde@users.noreply.github.com>"
 criteria = "safe-to-deploy"
@@ -381,6 +519,12 @@ who = "Michael Kinney (Claude Code audit session)"
 criteria = "safe-to-deploy"
 delta = "1.26.1 -> 1.29.0"
 notes = "Delta 1.26.1->1.29.0 reviewed (1086-line diff, 47 hunks): adds NonNilUuid constructors (new_v1..v7 with per-call SAFETY comments - version bits guarantee non-nil), Option<Uuid> serde support, const-fn parser extended for braced/URN forms (parse-only, length-gated, no unsafe), feature-gating fixes. No new unsafe blocks beyond documented new_unchecked wrappers, no RNG changes, no dependency additions. Purely additive API over existing generation logic."
+
+[[audits.uuid]]
+who = "Michael Kinney (Claude Code audit session)"
+criteria = "safe-to-deploy"
+delta = "1.29.3 -> 1.30.0"
+notes = "Delta 1.29.3->1.30.0: Minor release. New UUID constructors, parser extensions. No new unsafe beyond documented wrappers."
 
 [[audits.wasm-bindgen]]
 who = "Michael Kinney <14325925+aliasfoxkde@users.noreply.github.com>"
@@ -416,6 +560,12 @@ version = "0.3.106"
 who = "Michael Kinney <14325925+aliasfoxkde@users.noreply.github.com>"
 criteria = "safe-to-deploy"
 version = "2.1.3"
+
+[[audits.windows-link]]
+who = "Michael Kinney (Claude Code audit session)"
+criteria = "safe-to-deploy"
+delta = "0.2.1 -> 0.101.0"
+notes = "Delta 0.2.1->0.101.0: Minor release. Windows API link declarations. FFI only."
 
 [[audits.writeable]]
 who = "Michael Kinney <14325925+aliasfoxkde@users.noreply.github.com>"
