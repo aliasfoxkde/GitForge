@@ -2166,7 +2166,7 @@ pub(crate) async fn run_pool_reaper_loop(
     policy: PoolPolicy,
     interval_secs: u64,
 ) {
-    let source = match DockerContainerSource::connect_with_timeout(POOL_REAPER_CALL_TIMEOUT) {
+    let source = match DockerContainerSource::connect_with_timeout(POOL_REAPER_CALL_TIMEOUT).await {
         Ok(source) => source,
         Err(error) => {
             tracing::warn!("warm-pool reaper unavailable: {}", error);
@@ -2310,7 +2310,7 @@ pub(crate) async fn run_reconciler_loop(
     active_jobs: ActiveJobRegistry,
     config: ReconcilerLoopConfig,
 ) {
-    let source = match DockerContainerSource::connect_with_timeout(config.policy.call_timeout) {
+    let source = match DockerContainerSource::connect_with_timeout(config.policy.call_timeout).await {
         Ok(source) => Arc::new(source),
         Err(e) => {
             tracing::warn!("abandoned-container reconciler unavailable: {}", e);

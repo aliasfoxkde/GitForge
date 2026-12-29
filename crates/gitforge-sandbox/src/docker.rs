@@ -37,11 +37,29 @@ pub(crate) fn docker_client_timeout() -> u64 {
         .unwrap_or(120) // bollard's DEFAULT_TIMEOUT
 }
 
+/// Connect to the Docker daemon and settle on an API version it accepts.
+///
+/// bollard's `API_DEFAULT_VERSION` is the newest API the library knows
+/// (1.57 in bollard 0.22). A daemon that does not know that version
+/// answers every request with HTTP 400 — "client version 1.57 is too
+/// new. Maximum supported API version is 1.55" — so one dependency bump
+/// can take down every docker-backed operation at once, on a host whose
+/// daemon is older than the client library. `negotiate_version` asks the
+/// daemon which version it speaks and uses that one, so the same build
+/// works against old and new daemons.
+pub(crate) async fn connect_docker(socket: &str, client_timeout: u64) -> Result<Docker> {
+    let docker = Docker::connect_with_unix(socket, client_timeout, API_DEFAULT_VERSION)
+        .map_err(|e| Error::sandbox(format!("failed to connect to Docker: {e}")))?;
+    docker
+        .negotiate_version()
+        .await
+        .map_err(|e| Error::sandbox(format!("failed to negotiate the Docker API version: {e}")))
+}
+
 /// Convert a requested core count to a safe CFS quota, bounded by the
 /// host's available parallelism. `cpu_ms` is a runtime budget and must not
 /// be used as a per-period quota.
-fn cpu_quota_micros(requested_cores: u32, available_cores: u32) -> i64 {
-    let available_cores = available_cores.max(1);
+fn cpu_quota_micros(requested_cores: u32, available_cores: u32) -> i64 {    let available_cores = available_cores.max(1);
     let bounded_cores = requested_cores.clamp(1, available_cores);
     i64::from(bounded_cores) * CPU_PERIOD_MICROS
 }
@@ -301,8 +319,7 @@ impl DockerSandbox {
         // containers, and a `{docker_socket}` mount binds this socket
         // into the job's container.
         let socket = gitforge_common::docker_socket();
-        let docker = Docker::connect_with_unix(&socket, client_timeout, API_DEFAULT_VERSION)
-            .map_err(|e| Error::sandbox(format!("failed to connect to Docker: {e}")))?;
+        let docker = connect_docker(&socket, client_timeout).await?;
 
         // Verify connection by pinging Docker
         docker
