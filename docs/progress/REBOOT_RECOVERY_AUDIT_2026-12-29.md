@@ -7,10 +7,11 @@
 - The Fedora workspaces mount resolves to the SWARMONE GitForge workspace
   tree. The mount is present; the observed issue is storage-domain metadata,
   not a missing directory.
-- The runner environment file now sets
+- The runner environment file sets
   `GITFORGE_STORAGE_DOMAIN=swarmone-local-nvme`, matching the shared
-  workspace storage domain. The running process still has its old environment;
-  apply the change only at the next safe, drained runner start.
+  workspace storage domain. The running runner now carries that value: it
+  was restarted onto the released binary during the 2026-12-29 cutover,
+  and its registration row reads `swarmone-local-nvme`.
 - `scripts/gitforge-status` now detects the deployed
   `gitforge-runner-fedora.service` user unit. The current report still grades
   the host degraded because that unit has no explicit memory or task limits.
@@ -143,6 +144,34 @@ the cutover is verified, so a failed cut rolls back to
 flight. A busy fleet defers the whole cutover, and this platform is busy
 while its lanes run, so the cutover is driven by hand here.
 
+## The fix is deployed (2026-12-29)
+
+The bundle `gitforge-99780942-20261229` carries the fix and is the live
+release.
+
+| Evidence | Result |
+|---|---|
+| Bundle | `releases/gitforge-99780942-20261229`, source commit `99780942`, 4 binaries, `READY` + manifest |
+| Binary stamps | all four report `commit=99780942… dirty=false built=2026-12-29T19:22:05Z toolchain=rustc 1.100.0 (0ef1bc386 2026-11-09)` — the same toolchain the bundle it replaces was built with |
+| Gate | `gitforge-release-gate` passed inside the cut: run `ea0487b7` is green 9/9 for that exact commit, and its durable rows cover the persisted definition name for name |
+| Pointer | `releases/gitforge-current -> gitforge-99780942-20261229`; `gitforge-418f4aa9-20261221` is retained for rollback |
+| Services | `gitforge@api` 1162217, `gitforge@ci` 1162222, `gitforge@git-server` 1162218; `/health` on 42780, 42781 and 42782 all answer 200 |
+| Runner | the Fedora `gitforge-runner-fedora.service` now runs `~/.local/bin/gitforge-runner-99780942`, sha256 `9ad99115…`, identical to the bundle's `bin/runner`, with `GITFORGE_STORAGE_DOMAIN=swarmone-local-nvme` — the value its environment file has carried since the earlier change and the running process had never adopted |
+| Runner registration | row `bdcc23ed` (`fedora-docker`) is `online`, labels `["fedora","docker"]`, `storage_domain=swarmone-local-nvme` |
+
+The cutover ran through the repository's own tool,
+`scripts/gitforge-remote-cutover --units system`, not a hand-rolled
+sequence: it drained first, stopped the scheduler before the stateless
+units, flipped the pointer atomically, and restarted in that order. Its
+drain window expired with one job in flight, so the tool recorded the race
+it accepts by design; the fence re-adopted that job at boot
+(`re-adopted running jobs that survived the restart fence readopted=1`),
+and no job was lost.
+
+The end-to-end proof is a run dispatched by the new scheduler on the
+deployed commit: `7053e31f` on `99780942`, triggered through
+`POST /api/pipelines/{id}/runs`.
+
 ## Work order
 
 1. **Done.** The focused test passed on the pushed commit `212ca1a0`, and
@@ -151,12 +180,14 @@ while its lanes run, so the cutover is driven by hand here.
    cancellation control, not through runner administration: both reached a
    terminal state and the generic-row churn stopped. Runner administration
    still requires a maintainer session (403).
-3. **In progress.** The fix is on the deployed lineage as
+3. **Done.** The fix is on the deployed lineage as
    `release/ci-redrive-fix-2026-12-29` (`99780942`), whose platform run
-   `ea0487b7` is the exact-SHA gate for the bundle cut.
-4. During the release restart, apply the updated Fedora runner storage
-   domain and verify it in the runner registration. Keep the prior release
-   pointer for rollback.
+   `ea0487b7` was the exact-SHA gate for the bundle cut, and the cut bundle
+   `gitforge-99780942-20261229` is the live release.
+4. **Done.** The Fedora runner was restarted onto the released binary during
+   the cutover, which is also the moment the updated storage domain took
+   effect: the runner registration row now reads `swarmone-local-nvme`. The
+   prior release pointer is retained for rollback.
 5. In `server-config`, review the pre-existing work before changing the disk
    monitor to resolve the volume by stable device identity instead of
    `/dev/sda`; then verify its next scheduled check.
