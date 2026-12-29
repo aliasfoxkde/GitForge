@@ -1435,7 +1435,8 @@ mod tests {
         if std::env::var("GITFORGE_RECONCILER_DOCKER_CANARY").as_deref() != Ok("1") {
             return;
         }
-        let Ok(source) = DockerContainerSource::connect_with_timeout(Duration::from_secs(5)).await else {
+        let Ok(source) = DockerContainerSource::connect_with_timeout(Duration::from_secs(5)).await
+        else {
             // Docker/Podman was declared available by the CI lane guard but
             // is not actually reachable. Skip instead of failing so the
             // lane stays green on misconfigured runners.

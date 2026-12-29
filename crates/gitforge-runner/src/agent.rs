@@ -2310,7 +2310,8 @@ pub(crate) async fn run_reconciler_loop(
     active_jobs: ActiveJobRegistry,
     config: ReconcilerLoopConfig,
 ) {
-    let source = match DockerContainerSource::connect_with_timeout(config.policy.call_timeout).await {
+    let source = match DockerContainerSource::connect_with_timeout(config.policy.call_timeout).await
+    {
         Ok(source) => Arc::new(source),
         Err(e) => {
             tracing::warn!("abandoned-container reconciler unavailable: {}", e);

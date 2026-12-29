@@ -59,7 +59,8 @@ pub(crate) async fn connect_docker(socket: &str, client_timeout: u64) -> Result<
 /// Convert a requested core count to a safe CFS quota, bounded by the
 /// host's available parallelism. `cpu_ms` is a runtime budget and must not
 /// be used as a per-period quota.
-fn cpu_quota_micros(requested_cores: u32, available_cores: u32) -> i64 {    let available_cores = available_cores.max(1);
+fn cpu_quota_micros(requested_cores: u32, available_cores: u32) -> i64 {
+    let available_cores = available_cores.max(1);
     let bounded_cores = requested_cores.clamp(1, available_cores);
     i64::from(bounded_cores) * CPU_PERIOD_MICROS
 }
