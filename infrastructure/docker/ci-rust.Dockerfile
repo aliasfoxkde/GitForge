@@ -93,6 +93,15 @@ RUN cargo fetch --locked
 COPY fuzz/ fuzz/
 RUN cd fuzz && cargo fetch --locked
 
+# The digests of the lockfiles this image was built from are baked in, so a
+# job can tell in one second whether the image it runs matches the commit
+# under test. scripts/ci-image-lock-check.sh compares them with the
+# checkout's lockfiles and reports a stale image once, with the rebuild
+# command, instead of letting every cargo job die with "candidate versions
+# found which didn't match".
+RUN sha256sum Cargo.lock fuzz/Cargo.lock > /usr/local/share/ci-lock-digests
+ENV CI_LOCK_DIGESTS_FILE=/usr/local/share/ci-lock-digests
+
 # Once the cache is warm, any crate that escapes it means the image is stale
 # relative to Cargo.lock — fail the job in seconds with a clear message
 # instead of hanging on a stalled download for minutes.

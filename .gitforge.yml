@@ -57,6 +57,15 @@
 #   registry carried only thiserror 2.0.21, so the clippy job failed
 #   offline with "candidate versions found which didn't match" and every
 #   other cargo job on that run died with it.
+#   Tag 29 was built on Fedora from this branch's Cargo.lock and the
+#   refreshed fuzz/Cargo.lock, and it bakes the digests of both lockfiles
+#   into the image. The detect-changes job now compares those digests with
+#   the checkout's lockfiles (scripts/ci-image-lock-check.sh), so a stale
+#   image is reported once, with both digests and the rebuild command,
+#   instead of as N cargo jobs dying with "candidate versions found which
+#   didn't match". scripts/ci-image-build.sh performs the whole repair —
+#   it builds the image from the current commit's lockfiles and rewrites
+#   every image field in this file.
 #   Rebuild and bump the tag whenever Cargo.lock changes or the baked
 #   tooling changes — a stale cache fails every cargo job in seconds with
 #   "candidate versions found which didn't match" (v11 baked the
@@ -93,6 +102,16 @@ jobs:
   - name: detect-changes
     image: dsc-ci-rust:28
     steps:
+      - name: CI image matches this commit's lockfiles
+        # The cargo jobs run offline against the crate registry baked into
+        # the image. When the committed lockfiles move, that baked cache no
+        # longer matches and every cargo job fails in seconds with "candidate
+        # versions found which didn't match" — a symptom that names neither
+        # the image nor the lockfile. The image carries the digests of the
+        # lockfiles it was built from, so this check reports the mismatch
+        # once, with both digests and the rebuild command, before the cargo
+        # jobs start.
+        run: bash scripts/ci-image-lock-check.sh
       - name: Enumerate changed files and classify
         # Populates CI_CHANGE_* vars used by downstream skip_if conditions.
         # Always runs — it is the source of pipeline_env for the whole DAG.
