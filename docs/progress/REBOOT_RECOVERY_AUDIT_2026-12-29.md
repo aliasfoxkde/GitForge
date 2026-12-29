@@ -191,6 +191,25 @@ deployed commit: `7053e31f` on `99780942`, triggered through
 5. In `server-config`, review the pre-existing work before changing the disk
    monitor to resolve the volume by stable device identity instead of
    `/dev/sda`; then verify its next scheduled check.
-6. Re-run health, systemd, runner-registration, storage-mount, and CI
-   completion checks. Install runner resource limits only after the documented
-   child-accounting validation is complete.
+6. **Done, except the deferred limit.** The post-deploy checks were re-run:
+   `scripts/gitforge-status` reports `overall: healthy`, with the three
+   SWARMONE units active, answering 200, and running the promoted bundle's
+   binaries, and the runner registry showing one runner online and none stale.
+   Getting there took one host correction: the local runner instance was
+   still merely disabled, so the report graded this healthy host `degraded`
+   for a component it deliberately retired when CI moved to the fedora host.
+   `gitforge@runner.service` is now masked, the same treatment
+   `gitforge@scheduler.service` already had, and the report's own rule —
+   a masked unit is retired, so it neither degrades the verdict nor reports a
+   policy gap — applies as written. The runner's resource limits remain
+   deferred until the documented child-accounting validation is complete.
+
+## Post-deploy checks
+
+| Check | Result |
+|---|---|
+| `gitforge@api` / `gitforge@ci` / `gitforge@git-server` | active, HTTP 200, running `releases/gitforge-99780942-20261229/bin/*` |
+| `scripts/gitforge-status` | `overall: healthy` |
+| Runner registry | 1 online, 0 stale-online (`fedora-docker`, `storage_domain=swarmone-local-nvme`) |
+| End-to-end run on the deployed commit | `7053e31f` on `99780942` — 9 of 9 jobs succeeded, dispatched by the new scheduler through `POST /api/pipelines/{id}/runs` |
+| Legacy-row churn | 5,029 rows, unchanged from before the deploy — no new generic rows |
