@@ -640,12 +640,17 @@ pub struct DockerContainerSource {
 impl DockerContainerSource {
     /// Connect to the local Docker daemon. Fails if Docker is not
     /// reachable — the reconciler never runs against a stub.
-    pub fn connect() -> Result<Self> {
-        Self::connect_with_timeout(Duration::from_secs(10))
+    pub async fn connect() -> Result<Self> {
+        Self::connect_with_timeout(Duration::from_secs(10)).await
     }
 
     /// Connect with a bounded timeout applied to every Docker API operation.
-    pub fn connect_with_timeout(call_timeout: Duration) -> Result<Self> {
+    ///
+    /// The connection negotiates the daemon's API version: a client that
+    /// demands a version the daemon does not know fails every call with
+    /// "client version 1.57 is too new", which would leave the reconciler
+    /// unable to see or reclaim the very containers it exists to reclaim.
+    pub async fn connect_with_timeout(call_timeout: Duration) -> Result<Self> {
         if call_timeout.is_zero() {
             return Err(Error::sandbox(
                 "reconciler Docker call timeout must be positive",
@@ -655,12 +660,9 @@ impl DockerContainerSource {
         // containers the runner leaked, and a reconciler pointed at another
         // daemon would never see them.
         let socket = gitforge_common::docker_socket();
-        let docker = bollard::Docker::connect_with_unix(
-            &socket,
-            crate::docker::docker_client_timeout(),
-            bollard::API_DEFAULT_VERSION,
-        )
-        .map_err(|e| Error::sandbox(format!("reconciler docker connect failed: {e}")))?;
+        let docker = crate::docker::connect_docker(&socket, crate::docker::docker_client_timeout())
+            .await
+            .map_err(|e| Error::sandbox(format!("reconciler docker connect failed: {e}")))?;
         Ok(Self {
             docker,
             call_timeout,
@@ -1433,7 +1435,7 @@ mod tests {
         if std::env::var("GITFORGE_RECONCILER_DOCKER_CANARY").as_deref() != Ok("1") {
             return;
         }
-        let Ok(source) = DockerContainerSource::connect_with_timeout(Duration::from_secs(5)) else {
+        let Ok(source) = DockerContainerSource::connect_with_timeout(Duration::from_secs(5)).await else {
             // Docker/Podman was declared available by the CI lane guard but
             // is not actually reachable. Skip instead of failing so the
             // lane stays green on misconfigured runners.
