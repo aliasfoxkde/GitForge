@@ -60,7 +60,10 @@ jobs:
     # unavailable and their head commits are not on the mirror. The
     # required-check gap this would leave is acceptable — the live
     # Safeguards ruleset carries no required_status_checks rule.
-    if: vars.GITFORGE_ENABLED == 'true' && !github.event.pull_request.head.repo.fork
+    # Dependabot PRs are skipped for the same reason: GitHub does not
+    # pass repository secrets to workflows triggered by dependabot, so
+    # the lane would fail with empty credentials (#406).
+    if: vars.GITFORGE_ENABLED == 'true' && !github.event.pull_request.head.repo.fork && github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ${{ !github.event.pull_request.head.repo.fork && fromJSON('["self-hosted", "linux", "x64", "gitforge-github"]') || 'ubuntu-latest' }}
     outputs:
       run_id: ${{ steps.publish.outputs.run_id }}
@@ -210,7 +213,7 @@ jobs:
   poll-build:
     name: Poll GitForge Build Status
     needs: publish-build
-    if: needs.publish-build.outputs.build_status == 'enqueued'
+    if: needs.publish-build.outputs.build_status == 'enqueued' && github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ${{ !github.event.pull_request.head.repo.fork && fromJSON('["self-hosted", "linux", "x64", "gitforge-github"]') || 'ubuntu-latest' }}
     outputs:
       terminal_status: ${{ steps.poll.outputs.terminal_status }}
@@ -380,7 +383,7 @@ jobs:
   report-status:
     name: Report Build Status
     needs: [publish-build, poll-build]
-    if: always() && vars.GITFORGE_ENABLED == 'true' && !github.event.pull_request.head.repo.fork
+    if: always() && vars.GITFORGE_ENABLED == 'true' && !github.event.pull_request.head.repo.fork && github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ${{ !github.event.pull_request.head.repo.fork && fromJSON('["self-hosted", "linux", "x64", "gitforge-github"]') || 'ubuntu-latest' }}
     steps:
       - name: Report completion
