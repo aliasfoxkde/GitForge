@@ -79,7 +79,7 @@ if [[ "$rewrite_only" -eq 0 ]]; then
     cp "$DOCKERFILE" "$ctx/ci-rust.Dockerfile"
 
     docker build --security-opt label=disable \
-        -f ci-rust.Dockerfile -t "$image" "$ctx"
+        -f "$ctx/ci-rust.Dockerfile" -t "$image" "$ctx"
 fi
 
 # Point the pipeline at the new tag. Every cargo job names the same image, so
