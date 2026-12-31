@@ -22,6 +22,7 @@ required validation gate has passed on the measured source revision.
 | Input validation | Four invalid CLI forms return exit 2 and usage text in the process test | 4/4 cases | 4/4 manual | 4/4 (10), process suite passed |
 | Quality gates | Managed format, strict workspace Clippy, workspace tests, and coverage at the repo’s 82% hard floor | 4/4 gates | Not measured on this branch | 4/4 (10): format and Clippy pass; the full workspace suite passed in coverage; 84.46% exceeds 82%. A repeat test run after a test-helper-only cleanup was stopped by host I/O pressure; Clippy compiled all current test targets cleanly. |
 | Scoped AAK findings | AAK critical/high/medium/low/info findings in changed executable and test source | At most 1 finding | Not measured | 0 findings (10) |
+| Hosted PR checks | GitHub PR checks complete without failures, including Aegis and Rust security checks | All required checks successful | No PR | PR #416 is open; 3 checks passed and 15 remain pending |
 
 The manual baseline counts are retained as context, not substituted for
 automated results. The process contract has four independently reported test
