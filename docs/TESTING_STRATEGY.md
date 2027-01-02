@@ -75,7 +75,7 @@ The measured 2026-08-25 workspace baseline is:
 
 | Metric | Baseline | Current gate | Target |
 | --- | ---: | ---: | ---: |
-| Lines | 79.98% | 79.9% | 99% |
+| Lines | 79.98% | 82% | 99% |
 | Regions | 81.47% | report-only | 99% |
 | Functions | 81.36% | report-only | 99% |
 

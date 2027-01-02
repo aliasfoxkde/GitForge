@@ -8,6 +8,7 @@ This directory contains the canonical GitForge documentation. Use this page as t
 |------|----------|
 | Architecture overview | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | API Reference | [API.md](API.md) |
+| CLI Success Metrics | [CLI_SUCCESS_METRICS.md](CLI_SUCCESS_METRICS.md) |
 | Deployment | [DEPLOYMENT.md](DEPLOYMENT.md) |
 | Runbook | [RUNBOOK.md](RUNBOOK.md) |
 | Contributing | [CONTRIBUTING.md](CONTRIBUTING.md) |

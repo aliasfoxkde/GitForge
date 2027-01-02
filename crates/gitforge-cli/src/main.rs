@@ -246,7 +246,7 @@ enum Commands {
         #[arg(short, long)]
         push: bool,
         /// Pull remote state to local
-        #[arg(short, long)]
+        #[arg(long)]
         pull: bool,
         /// Initialize local storage
         #[arg(long)]
@@ -1525,6 +1525,49 @@ mod tests {
 
     fn test_command(command: Commands) -> Commands {
         command
+    }
+
+    #[test]
+    fn check_scope_falls_back_to_workspace_without_graph() {
+        assert_eq!(
+            select_check_scope(None, &["crates/gitforge-cli/src/main.rs".into()], false),
+            CheckScope::Workspace
+        );
+    }
+
+    #[test]
+    fn check_scope_uses_workspace_when_full_or_no_changes() {
+        let graph = gitforge_graph::DependencyGraph::new();
+        assert_eq!(
+            select_check_scope(Some(&graph), &[], false),
+            CheckScope::Workspace
+        );
+        assert_eq!(
+            select_check_scope(
+                Some(&graph),
+                &["crates/gitforge-cli/src/main.rs".into()],
+                true
+            ),
+            CheckScope::Workspace
+        );
+    }
+
+    #[test]
+    fn check_scope_selects_affected_packages_for_known_changes() {
+        let mut graph = gitforge_graph::DependencyGraph::new();
+        graph.register_crate_files(
+            "gitforge-cli",
+            vec!["crates/gitforge-cli/src/main.rs".into()],
+        );
+
+        assert_eq!(
+            select_check_scope(
+                Some(&graph),
+                &["crates/gitforge-cli/src/main.rs".into()],
+                false
+            ),
+            CheckScope::Packages(vec!["gitforge-cli".into()])
+        );
     }
 
     #[tokio::test]

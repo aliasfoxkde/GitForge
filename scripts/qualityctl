@@ -106,7 +106,7 @@ manifest = {
         "docker_available": shutil.which("docker") is not None,
         "aegis_available": shutil.which("aegis") is not None,
         "aegis_commit": "04685c76c5488569b447fd8c1aefbedd01343459",
-        "coverage_floor_lines": 79.9,
+        "coverage_floor_lines": 82,
     },
     "stages": [],
 }
@@ -142,7 +142,7 @@ record_stage clippy clippy --workspace --all-targets -- -D warnings || failed=1
 record_stage test test --workspace --locked --no-fail-fast -- --test-threads=2 || failed=1
 if [[ "$FAST" != true ]]; then
     record_stage coverage llvm-cov --workspace --all-features --locked --no-fail-fast \
-        --cobertura --output-path target/quality/cobertura.xml --fail-under-lines 79.9 || failed=1
+        --cobertura --output-path target/quality/cobertura.xml --fail-under-lines 82 || failed=1
 fi
 
 python3 - "$manifest" "$failed" "$JSON" <<'PY'
